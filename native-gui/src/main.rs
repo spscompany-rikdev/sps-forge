@@ -245,7 +245,7 @@ impl ForgeApp {
         vis.window_fill = t.card;
         vis.widgets.inactive.bg_fill = t.card;
         vis.widgets.hovered.bg_fill = t.card;
-        vis.widgets.hovered.bg_stroke = Stroke::new(1.5, t.accent);
+        vis.widgets.hovered.bg_stroke = Stroke::new(1.5_f32, t.accent);
         vis.selection.bg_fill = t.accent;
         vis.override_text_color = Some(t.fg);
         ctx.set_visuals(vis);
@@ -365,7 +365,7 @@ impl ForgeApp {
                 self.cursor_ring.y += (pos.y - self.cursor_ring.y) * 0.25;
             }
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("forge_cursor")));
-            painter.circle_stroke(self.cursor_ring, 16.0, Stroke::new(1.8, accent));
+            painter.circle_stroke(self.cursor_ring, 16.0, Stroke::new(1.8_f32, accent));
             painter.circle_filled(self.cursor_ring, 16.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26));
             painter.circle_filled(pos, 3.8, Color32::WHITE);
             ctx.request_repaint();
@@ -569,7 +569,7 @@ impl eframe::App for ForgeApp {
                     for (is_u, txt) in &self.messages {
                         egui::Frame::none()
                             .fill(THEMES[self.theme_idx].card)
-                            .corner_radius(Rounding::same(10))
+                            .rounding(Rounding::same(10.0))
                             .inner_margin(10.0)
                             .show(ui, |ui| {
                                 ui.label(RichText::new(if *is_u { "You" } else { "SPS Forge" }).strong().color(accent));
@@ -660,7 +660,7 @@ impl eframe::App for ForgeApp {
                 ui.heading("Interface Theme Store (10 Native GPU Themes)");
                 ui.horizontal_wrapped(|ui| {
                     for (idx, t) in THEMES.iter().enumerate() {
-                        let btn = egui::Button::new(RichText::new(t.name).color(t.fg)).fill(t.card).stroke(Stroke::new(2.0, if self.theme_idx == idx { t.accent } else { t.surface }));
+                        let btn = egui::Button::new(RichText::new(t.name).color(t.fg)).fill(t.card).stroke(Stroke::new(2.0_f32, if self.theme_idx == idx { t.accent } else { t.surface }));
                         if ui.add_sized([180.0, 52.0], btn).clicked() {
                             self.theme_idx = idx;
                             self.toast_msg = format!("Theme applied: {}", t.name);

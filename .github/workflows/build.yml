@@ -24,7 +24,7 @@ jobs:
       - name: Zig guard tests
         run: |
           cd zig
-          zig build test
+          zig test forge_guard.zig
       - name: Python scripts syntax check
         run: python3 -m py_compile tools/gen_update_key.py tools/setup_linux_sandbox.py
       - name: UI JS syntax check
@@ -57,7 +57,7 @@ jobs:
       - name: Build Zig security guard
         run: |
           cd zig
-          zig build -Doptimize=ReleaseSafe
+          zig build-lib forge_guard.zig -O ReleaseSafe
       - name: Build C++20 host
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
