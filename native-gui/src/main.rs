@@ -1015,15 +1015,26 @@ impl ForgeApp {
         }
     }
 
+    fn position_do_live_top_center(&self, ctx: &egui::Context, width: f32, height: f32) {
+        let mon_w = ctx
+            .input(|i| i.viewport().monitor_size)
+            .map(|s| s.x)
+            .filter(|&w| w > 400.0)
+            .unwrap_or(1366.0);
+        let x = ((mon_w - width) * 0.5).max(12.0);
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(width, height)));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, 14.0)));
+    }
+
     fn enter_do_live(&mut self, ctx: &egui::Context) {
         self.mode = AppMode::DoLive;
         self.do_live_settings_open = false;
         ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
-        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(560.0, 92.0)));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(560.0, 130.0)));
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(680.0, 108.0)));
-        self.do_live_status = "Floating Do Live bar active · Esc to restore".to_string();
+        self.position_do_live_top_center(ctx, 720.0, 154.0);
+        self.do_live_status = "Top-center Do Live hover active · Drag header to move · Esc to restore".to_string();
     }
 
     fn exit_do_live(&mut self, ctx: &egui::Context, next_mode: AppMode) {
@@ -2227,26 +2238,52 @@ fn is_safe_pkg_name(pkg: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '+')
 }
 
+fn active_work_root(_work_dir: &str) -> PathBuf {
+    // STRICT ISOLATION: AI file tools are ALWAYS locked inside the AI's own dedicated sandbox folder,
+    // NEVER inside the user's selected host folder or anywhere else on the user's computer.
+    let raw = sandbox_scratch_dir();
+    let _ = fs::create_dir_all(&raw);
+    fs::canonicalize(&raw).unwrap_or(raw)
+}
+
 fn resolve_safe_tool_path(raw: &str, work_dir: &str) -> Result<PathBuf, String> {
     let cleaned = raw.trim().trim_matches('"').trim_matches('\'');
-    if cleaned.is_empty() || cleaned.contains("..") {
-        return Err("Invalid path (parent directory traversal '..' is blocked).".to_string());
+    if cleaned.is_empty() {
+        return Err("Empty path is not allowed.".to_string());
     }
-    let base = if !work_dir.trim().is_empty() && Path::new(work_dir.trim()).exists() {
-        PathBuf::from(work_dir.trim())
-    } else {
-        sandbox_scratch_dir()
-    };
+    if cleaned.contains("..") {
+        return Err("Blocked: parent directory traversal ('..') is not allowed outside your work folder.".to_string());
+    }
+    let root = active_work_root(work_dir);
     let p = Path::new(cleaned);
-    if p.is_absolute() {
-        if p.starts_with(&base) || p.starts_with(sandbox_scratch_dir()) {
-            Ok(p.to_path_buf())
-        } else {
-            Err("Absolute paths outside the working folder or sandbox are blocked.".to_string())
-        }
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
     } else {
-        Ok(base.join(p))
+        root.join(p)
+    };
+    // Canonical check prevents symlinks or alternate paths escaping the user's work folder
+    if candidate.exists() {
+        let canon = fs::canonicalize(&candidate).map_err(|e| format!("Invalid path: {}", e))?;
+        if !canon.starts_with(&root) {
+            return Err(format!("Blocked: path '{}' is outside your dedicated work folder ({}).", cleaned, root.display()));
+        }
+        return Ok(canon);
     }
+    if let Some(parent) = candidate.parent() {
+        if parent.exists() {
+            let canon_parent = fs::canonicalize(parent).map_err(|e| format!("Invalid parent folder: {}", e))?;
+            if !canon_parent.starts_with(&root) {
+                return Err(format!("Blocked: path '{}' is outside your dedicated work folder ({}).", cleaned, root.display()));
+            }
+            if let Some(fname) = candidate.file_name() {
+                return Ok(canon_parent.join(fname));
+            }
+        }
+    }
+    if !candidate.starts_with(&root) {
+        return Err(format!("Blocked: path '{}' is outside your dedicated work folder ({}).", cleaned, root.display()));
+    }
+    Ok(candidate)
 }
 
 fn tool_read_file_safe(raw_path: &str, work_dir: &str) -> Result<String, String> {
@@ -2261,11 +2298,60 @@ fn tool_write_file_safe(arg: &str, work_dir: &str) -> Result<String, String> {
         .split_once('\n')
         .ok_or_else(|| "write_file requires: path on first line, then file content on following lines.".to_string())?;
     let p = resolve_safe_tool_path(raw_path, work_dir)?;
+    let root = active_work_root(work_dir);
+    if p == root {
+        return Err("Blocked: cannot overwrite the root work folder itself.".to_string());
+    }
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
     fs::write(&p, content).map_err(|e| format!("Failed writing {}: {}", p.display(), e))?;
     Ok(format!("Wrote {} bytes to {}", content.len(), p.display()))
+}
+
+fn tool_delete_file_safe(raw_path: &str, work_dir: &str) -> Result<String, String> {
+    let p = resolve_safe_tool_path(raw_path, work_dir)?;
+    let root = active_work_root(work_dir);
+    if p == root {
+        return Err("Blocked: cannot delete the root work folder itself.".to_string());
+    }
+    if !p.exists() {
+        return Err(format!("File not found in work folder: {}", raw_path.trim()));
+    }
+    if p.is_dir() {
+        fs::remove_dir_all(&p).map_err(|e| format!("Failed deleting folder {}: {}", p.display(), e))?;
+        Ok(format!("Deleted folder inside work folder: {}", p.display()))
+    } else {
+        fs::remove_file(&p).map_err(|e| format!("Failed deleting file {}: {}", p.display(), e))?;
+        Ok(format!("Deleted file inside work folder: {}", p.display()))
+    }
+}
+
+fn tool_list_files_safe(sub_path: &str, work_dir: &str) -> Result<String, String> {
+    let root = active_work_root(work_dir);
+    let target = if sub_path.trim().is_empty() || sub_path.trim() == "." {
+        root.clone()
+    } else {
+        resolve_safe_tool_path(sub_path, work_dir)?
+    };
+    let rd = fs::read_dir(&target).map_err(|e| format!("Failed listing {}: {}", target.display(), e))?;
+    let mut entries = Vec::new();
+    for entry in rd.flatten().take(100) {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if p.is_dir() {
+            entries.push(format!("[DIR]  {}", name));
+        } else {
+            let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            entries.push(format!("[FILE] {} ({} bytes)", name, sz));
+        }
+    }
+    entries.sort();
+    if entries.is_empty() {
+        Ok(format!("Work folder {} is empty.", target.display()))
+    } else {
+        Ok(format!("Contents of {} ({} items shown):\n{}", target.display(), entries.len(), entries.join("\n")))
+    }
 }
 
 fn parse_tool_directive(reply: &str) -> Option<(String, String)> {
@@ -2379,10 +2465,14 @@ fn run_agent_with_tools(
     cancel: &Arc<AtomicBool>,
     tx: &mpsc::Sender<InferEvent>,
 ) -> Result<String, String> {
-    let system_prompt = "You are SPS Forge, a capable local AI assistant running with REAL built-in tools on the user's computer (safe for 16 GB RAM). You CAN search the live web, fetch webpages, run commands inside the isolated Linux sandbox, install/remove Alpine packages in the sandbox, and read/write files in the working folder.\n\nWhen you need to use a tool, reply ONLY with one tool tag:\n- <tool>web_search: search query</tool>\n- <tool>fetch_url: https://example.com</tool>\n- <tool>sandbox_run: ls -la</tool>\n- <tool>sandbox_pkg: add python3</tool> (or: del package)\n- <tool>read_file: filename.txt</tool>\n- <tool>write_file: filename.txt\nfile content here</tool>\n\nYou have conversation memory of previous messages in this chat — use them directly for follow-ups like 'translate that', 'explain more', or 'fix it'. NEVER say you cannot search the web or run commands.";
+    let active_root = active_work_root(work_dir);
+    let system_prompt = format!(
+        "You are SPS Forge, a careful, precise local AI assistant operating strictly inside your OWN dedicated isolated sandbox with a FIXED RAM limit (1 GB WSL2 sandbox cap, optimized for a 16 GB RAM computer). You have NO access to the user's personal computer folders — work carefully, accurately, and cleanly inside your own sandbox only.\n\nSTRICT SANDBOX BOUNDARY: You may ONLY read, write, list, and delete files inside your own isolated sandbox directory: {}\nAny attempt to access folders outside this sandbox is strictly blocked by the security core.\n\nBuilt-in tools — when using one, reply ONLY with one tool tag:\n- <tool>list_files: .</tool>\n- <tool>read_file: filename.txt</tool>\n- <tool>write_file: filename.txt\nfile content here</tool>\n- <tool>delete_file: filename.txt</tool>\n- <tool>sandbox_run: ls -la</tool>\n- <tool>sandbox_pkg: add python3</tool> (or: del package)\n- <tool>web_search: search query</tool>\n- <tool>fetch_url: https://example.com</tool>\n\nYou have conversation memory of previous messages in this chat — use them directly for follow-ups like 'translate that', 'explain more', or 'fix it'. NEVER claim you cannot search the web, manage files in your sandbox, or run commands in your sandbox.",
+        active_root.display()
+    );
 
     let mut messages: Vec<(String, String)> = vec![
-        ("system".to_string(), system_prompt.to_string()),
+        ("system".to_string(), system_prompt),
     ];
     for (role, content) in chat_history {
         messages.push((role.clone(), content.clone()));
@@ -2500,6 +2590,14 @@ fn run_agent_with_tools(
             "write_file" => match tool_write_file_safe(&tool_arg, work_dir) {
                 Ok(s) => ("WRITE".to_string(), s),
                 Err(e) => ("WRITE ERR".to_string(), e),
+            },
+            "delete_file" | "remove_file" | "rm_file" => match tool_delete_file_safe(&tool_arg, work_dir) {
+                Ok(s) => ("DELETE".to_string(), s),
+                Err(e) => ("DEL ERR".to_string(), e),
+            },
+            "list_files" | "ls_files" | "list_dir" => match tool_list_files_safe(&tool_arg, work_dir) {
+                Ok(s) => ("LIST".to_string(), s),
+                Err(e) => ("LIST ERR".to_string(), e),
             },
             other => ("TOOL ERR".to_string(), format!("Unknown tool: {}", other)),
         };
@@ -3382,12 +3480,9 @@ fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-fn sandbox_exec_blocking(cmd_str: &str, work_dir: &str, allow_net: bool, tx: &mpsc::Sender<SandboxEvent>) {
-    let target_dir = if !work_dir.trim().is_empty() && Path::new(work_dir.trim()).exists() {
-        PathBuf::from(work_dir.trim())
-    } else {
-        sandbox_scratch_dir()
-    };
+fn sandbox_exec_blocking(cmd_str: &str, _work_dir: &str, allow_net: bool, tx: &mpsc::Sender<SandboxEvent>) {
+    // STRICT ISOLATION: Commands ALWAYS run inside the dedicated sandbox directory, never user's host folders.
+    let target_dir = sandbox_scratch_dir();
 
     #[cfg(target_os = "linux")]
     {
@@ -4154,8 +4249,22 @@ impl eframe::App for ForgeApp {
         }
         let t = self.theme();
 
-        // Compact Floating Do Live Native Bar (Skydive-style pill)
+        // Top-Center Floating Do Live Hover Bar
         if self.stage == 2 && self.mode == AppMode::DoLive {
+            let last_ai_reply: Option<String> = self
+                .messages
+                .iter()
+                .rev()
+                .find(|m| !m.is_user && m.meta != "OOM GUARD" && m.meta != "ENGINE STATUS")
+                .map(|m| m.text.clone());
+            let want_h = if self.do_live_settings_open {
+                292.0
+            } else if self.is_generating || last_ai_reply.is_some() {
+                232.0
+            } else {
+                154.0
+            };
+
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::none()
@@ -4165,13 +4274,21 @@ impl eframe::App for ForgeApp {
                         .inner_margin(Margin::symmetric(12.0, 10.0)),
                 )
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    // Draggable header bar
+                    let header_resp = ui.horizontal(|ui| {
                         let (lr, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
                         draw_forge_logo(ui.painter(), lr.center(), 9.0, t);
                         pill_badge(ui, "DO LIVE", AppMode::DoLive.accent());
-                        let sel_lbl = self.current_model_display();
+                        let srv_dot_col = if self.llama_running {
+                            Color32::from_rgb(52, 211, 153)
+                        } else {
+                            Color32::from_rgb(245, 158, 11)
+                        };
+                        ui.label(RichText::new("●").size(10.0).color(srv_dot_col))
+                            .on_hover_text(if self.llama_running { "llama-server running" } else { "llama-server stopped" });
+                        let sel_lbl: String = self.current_model_display().chars().take(20).collect();
                         ComboBox::from_id_salt("dolive_vl_model")
-                            .width(195.0)
+                            .width(170.0)
                             .selected_text(sel_lbl)
                             .show_ui(ui, |ui| {
                                 if !self.scanned_models.is_empty() {
@@ -4203,36 +4320,48 @@ impl eframe::App for ForgeApp {
                                 }
                             });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if accent_button(ui, "Restore", t.accent, Vec2::new(68.0, 26.0)).clicked() {
+                            if accent_button(ui, "Restore", t.accent, Vec2::new(66.0, 26.0)).clicked() {
                                 self.exit_do_live(ctx, AppMode::Chat);
                             }
-                            if soft_button(ui, if self.do_live_settings_open { "Hide" } else { "Opts" }, t, Vec2::new(48.0, 26.0)).clicked() {
+                            if soft_button(ui, if self.do_live_settings_open { "Hide" } else { "Opts" }, t, Vec2::new(46.0, 26.0)).clicked() {
                                 self.do_live_settings_open = !self.do_live_settings_open;
-                                let h = if self.do_live_settings_open { 216.0 } else { 108.0 };
-                                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(680.0, h)));
+                                let nh = if self.do_live_settings_open { 292.0 } else if self.is_generating || last_ai_reply.is_some() { 232.0 } else { 154.0 };
+                                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(720.0, nh)));
                             }
-                            if soft_button(ui, if self.llama_running { "Stop Srv" } else { "Start Srv" }, t, Vec2::new(72.0, 26.0)).clicked() {
+                            if soft_button(ui, "Center", t, Vec2::new(54.0, 26.0)).on_hover_text("Snap pill to top-middle of screen").clicked() {
+                                self.position_do_live_top_center(ctx, 720.0, want_h);
+                            }
+                            if soft_button(ui, if self.llama_running { "Stop Srv" } else { "Start Srv" }, t, Vec2::new(68.0, 26.0)).clicked() {
                                 if self.llama_running { self.stop_llama_server(); } else { self.start_llama_server(true); }
                             }
-                            if soft_button(ui, if self.push_to_talk { "PTT" } else { "Mic" }, t, Vec2::new(44.0, 26.0)).clicked() {
+                            if soft_button(ui, if self.push_to_talk { "PTT" } else { "Mic" }, t, Vec2::new(40.0, 26.0)).clicked() {
                                 self.push_to_talk = !self.push_to_talk;
                             }
                         });
-                    });
+                    }).response;
+                    if header_resp.interact(Sense::drag()).dragged() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+
                     ui.add_space(6.0);
+                    // Command input + pinned Send / Stop button
                     ui.horizontal(|ui| {
-                        let w = ui.available_width() - 48.0;
+                        let w = (ui.available_width() - 44.0).max(160.0);
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.do_live_task)
-                                .hint_text("Type or speak command (click, scroll, type, inspect screen)...")
+                                .hint_text("Ask anything, search web, or run sandbox task... (Enter)")
                                 .desired_width(w)
                                 .margin(Margin::symmetric(10.0, 7.0)),
                         );
                         let (br, bresp) = ui.allocate_exact_size(Vec2::new(32.0, 32.0), Sense::click());
-                        ui.painter().circle_filled(br.center(), 15.0, if self.is_generating { Color32::from_rgb(244, 63, 94) } else { AppMode::DoLive.accent() });
+                        ui.painter().circle_filled(
+                            br.center(),
+                            15.0,
+                            if self.is_generating { Color32::from_rgb(244, 63, 94) } else { AppMode::DoLive.accent() },
+                        );
                         if self.is_generating {
-                            draw_stop_icon(ui.painter(), br.center(), 10.0, Color32::WHITE);
-                            if bresp.clicked() {
+                            draw_stop_icon(ui.painter(), br.center(), 10.5, Color32::WHITE);
+                            if bresp.on_hover_text("Stop task").clicked() {
                                 self.gen_cancel.store(true, Ordering::Relaxed);
                                 self.is_generating = false;
                                 self.gen_started = None;
@@ -4241,20 +4370,100 @@ impl eframe::App for ForgeApp {
                             }
                         } else {
                             draw_send_icon(ui.painter(), br.center(), 11.0, Color32::WHITE);
-                            if (bresp.clicked() || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))) && !self.do_live_task.trim().is_empty() {
+                            if (bresp.on_hover_text("Send task").clicked()
+                                || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
+                                && !self.do_live_task.trim().is_empty()
+                            {
                                 let tsk = self.do_live_task.clone();
                                 self.do_live_task.clear();
                                 self.do_live_status = format!("Running: {}", tsk.chars().take(48).collect::<String>());
                                 self.send_prompt_text(tsk);
+                                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(720.0, 232.0)));
                             }
                         }
                     });
+
+                    ui.add_space(6.0);
+                    // Quick-action hover bar chips
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Search Web").on_hover_text("Pre-fill live web search").clicked() {
+                            self.do_live_task = "search web for ".to_string();
+                        }
+                        if ui.small_button("Sandbox Run").on_hover_text("Ask AI to run a command in sandbox").clicked() {
+                            self.do_live_task = "run in sandbox: ".to_string();
+                        }
+                        if ui.small_button("Summarize").on_hover_text("Summarize the latest answer").clicked() {
+                            if let Some(ref last) = last_ai_reply {
+                                if !last.is_empty() && !self.is_generating {
+                                    self.send_prompt_text("Summarize your previous answer in 3 short bullet points.".to_string());
+                                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(720.0, 232.0)));
+                                }
+                            }
+                        }
+                        if let Some(ref last) = last_ai_reply {
+                            if ui.small_button("Speak").on_hover_text("Read latest answer aloud").clicked() {
+                                speak_text_async(last);
+                                self.do_live_status = "Reading answer aloud...".to_string();
+                            }
+                            if ui.small_button("Copy").on_hover_text("Copy latest answer").clicked() {
+                                ui.output_mut(|o| o.copied_text = last.clone());
+                                self.do_live_status = "Copied latest answer!".to_string();
+                            }
+                        }
+                        if ui.small_button("Retry").on_hover_text("Retry last prompt").clicked() && !self.is_generating {
+                            if let Some(up) = self.messages.iter().rev().find(|m| m.is_user).map(|m| m.text.clone()) {
+                                self.send_prompt_text(up);
+                            }
+                        }
+                        if ui.small_button("Clear").on_hover_text("Clear input").clicked() {
+                            self.do_live_task.clear();
+                        }
+                    });
+
+                    // Live step progress or latest answer preview inside the floating bar
+                    if self.is_generating {
+                        let secs = self.gen_started.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
+                        let (step_tag, step_desc) = self
+                            .live_steps
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| ("WORK".to_string(), "Thinking...".to_string()));
+                        ui.add_space(4.0);
+                        egui::Frame::none()
+                            .fill(t.card)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(Margin::symmetric(10.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    pill_badge(ui, &step_tag, t.accent2);
+                                    ui.add(egui::Label::new(RichText::new(format!("{} ({:.1}s)", step_desc, secs)).size(11.5).color(t.fg)).wrap());
+                                });
+                            });
+                    } else if let Some(last) = last_ai_reply {
+                        ui.add_space(4.0);
+                        egui::Frame::none()
+                            .fill(t.card)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(Margin::symmetric(10.0, 6.0))
+                            .show(ui, |ui| {
+                                ScrollArea::vertical()
+                                    .id_salt("dolive_reply_scroll")
+                                    .max_height(56.0)
+                                    .show(ui, |ui| {
+                                        ui.add(egui::Label::new(RichText::new(last).size(12.0).color(t.fg)).wrap());
+                                    });
+                            });
+                    }
+
                     if self.do_live_settings_open {
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         ui.separator();
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut self.do_live_auto_mmproj, "Auto-load mmproj");
                             ui.checkbox(&mut self.do_live_show_all_models, "Show all models");
+                            ui.checkbox(&mut self.sandbox_net_on, "Sandbox Net");
                             ui.label(RichText::new(format!("Server: {}", self.llama_status)).size(11.0).color(t.muted));
                         });
                         ui.horizontal(|ui| {
@@ -4265,7 +4474,7 @@ impl eframe::App for ForgeApp {
                                 }
                             }
                             ui.label("Endpoint:");
-                            ui.add(egui::TextEdit::singleline(&mut self.server_url).desired_width(160.0));
+                            ui.add(egui::TextEdit::singleline(&mut self.server_url).desired_width(150.0));
                         });
                         ui.label(RichText::new(&self.do_live_status).size(11.0).color(t.accent2));
                     }
@@ -4817,7 +5026,13 @@ impl eframe::App for ForgeApp {
                         if oom_ok { Color32::from_rgb(16, 185, 129) } else { Color32::from_rgb(244, 63, 94) },
                     );
                     if !self.toast_msg.is_empty() {
-                        ui.label(RichText::new(&self.toast_msg).size(12.0).color(t.accent2));
+                        let short_toast: String = if self.toast_msg.chars().count() > 46 {
+                            format!("{}...", self.toast_msg.chars().take(43).collect::<String>())
+                        } else {
+                            self.toast_msg.clone()
+                        };
+                        ui.label(RichText::new(short_toast).size(11.5).color(t.accent2))
+                            .on_hover_text(&self.toast_msg);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let sb_lbl = if self.sandbox_sidebar { "Hide Sandbox" } else { "Show Sandbox" };
@@ -5066,38 +5281,46 @@ impl eframe::App for ForgeApp {
                                 let mut action_retry: Option<usize> = None;
                                 let mut action_speak: Option<String> = None;
                                 for (idx, msg) in self.messages.iter().enumerate() {
-                                    ui.horizontal(|ui| {
-                                        if msg.is_user {
-                                            ui.add_space((ui.available_width() * 0.24).max(20.0));
+                                    let total_w = ui.available_width().max(240.0);
+                                    if msg.is_user {
+                                        let left_gap = (total_w * 0.20).max(20.0);
+                                        let inner_w = (total_w - left_gap - pad * 2.0 - 12.0).max(160.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(left_gap);
                                             egui::Frame::none()
                                                 .fill(t.elevated)
                                                 .stroke(Stroke::new(1.0_f32, t.border))
                                                 .rounding(Rounding::same(14.0))
                                                 .inner_margin(Margin::same(pad))
                                                 .show(ui, |ui| {
-                                                    ui.set_max_width(ui.available_width());
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(RichText::new(&msg.meta).size(10.5).strong().color(t.muted));
-                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                            if ui.small_button("Edit").on_hover_text("Load prompt into box to edit & resend").clicked() {
-                                                                action_edit = Some(msg.text.clone());
-                                                            }
-                                                            if ui.small_button("Copy").on_hover_text("Copy prompt").clicked() {
-                                                                action_copy = Some(msg.text.clone());
-                                                            }
+                                                    ui.vertical(|ui| {
+                                                        ui.set_width(inner_w);
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(RichText::new(&msg.meta).size(10.5).strong().color(t.muted));
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                if ui.small_button("Edit").on_hover_text("Load prompt into box to edit & resend").clicked() {
+                                                                    action_edit = Some(msg.text.clone());
+                                                                }
+                                                                if ui.small_button("Copy").on_hover_text("Copy prompt").clicked() {
+                                                                    action_copy = Some(msg.text.clone());
+                                                                }
+                                                            });
                                                         });
+                                                        ui.add_space(4.0);
+                                                        ui.add(egui::Label::new(RichText::new(&msg.text).size(13.5).color(t.fg)).wrap());
                                                     });
-                                                    ui.add_space(2.0);
-                                                    ui.add(egui::Label::new(RichText::new(&msg.text).size(13.5).color(t.fg)).wrap());
                                                 });
-                                        } else {
-                                            egui::Frame::none()
-                                                .fill(t.card)
-                                                .stroke(Stroke::new(1.0_f32, t.border))
-                                                .rounding(Rounding::same(14.0))
-                                                .inner_margin(Margin::same(pad))
-                                                .show(ui, |ui| {
-                                                    ui.set_max_width((ui.available_width() * 0.86).max(260.0));
+                                        });
+                                    } else {
+                                        let inner_w = (total_w * 0.88 - pad * 2.0).max(220.0);
+                                        egui::Frame::none()
+                                            .fill(t.card)
+                                            .stroke(Stroke::new(1.0_f32, t.border))
+                                            .rounding(Rounding::same(14.0))
+                                            .inner_margin(Margin::same(pad))
+                                            .show(ui, |ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.set_width(inner_w);
                                                     ui.horizontal(|ui| {
                                                         ui.label(RichText::new("SPS Forge").size(11.5).strong().color(t.fg));
                                                         pill_badge(ui, &msg.meta, t.accent2);
@@ -5113,11 +5336,11 @@ impl eframe::App for ForgeApp {
                                                             }
                                                         });
                                                     });
-                                                    ui.add_space(4.0);
+                                                    ui.add_space(6.0);
                                                     ui.add(egui::Label::new(RichText::new(&msg.text).size(13.5).color(t.fg)).wrap());
                                                 });
-                                        }
-                                    });
+                                            });
+                                    }
                                     ui.add_space(10.0);
                                 }
                                 if let Some(txt) = action_copy {
@@ -5404,8 +5627,10 @@ impl eframe::App for ForgeApp {
                                         ("fetch_url", "Fetches webpage text with script/HTML stripping (capped at 3,500 chars)", "READY"),
                                         ("sandbox_run", "Runs safe commands in WSL2 Alpine / QEMU / bwrap / Seatbelt (45s guard)", if self.sandbox_net_on { "ONLINE" } else { "AIR-GAPPED" }),
                                         ("sandbox_pkg", "AI installs/removes Alpine packages safely (validated package names only)", "AI ONLY"),
-                                        ("read_file", "Reads files inside working folder or sandbox scratch dir (3,500 char cap)", "READY"),
-                                        ("write_file", "Creates/updates files safely inside working folder or sandbox scratch dir", "READY"),
+                                        ("list_files", "Lists files strictly inside AI's own isolated sandbox (100-item cap)", "SANDBOX"),
+                                        ("read_file", "Reads files strictly inside AI's own isolated sandbox (3,500 char cap)", "SANDBOX"),
+                                        ("write_file", "Creates/updates files strictly inside AI's own isolated sandbox", "SANDBOX"),
+                                        ("delete_file", "Deletes files/folders strictly inside AI's own isolated sandbox only", "SANDBOX"),
                                     ];
                                     for (name, desc, status) in rows {
                                         ui.horizontal(|ui| {
