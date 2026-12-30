@@ -12,9 +12,17 @@ use sps_forge_core::{
     classify_command, oom_watchdog, os_sandbox_backend, recommend_safe_ctx, CommandDecision,
     OomStatus, PermissionMode,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const APP_VERSION: &str = "v2.4";
+const APP_VERSION: &str = "v2.5";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AppMode {
@@ -135,6 +143,7 @@ impl Effort {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
     Chat,
+    Downloads,
     Tools,
     Extensions,
     Skills,
@@ -466,10 +475,111 @@ struct SandboxStep {
     timestamp: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelKind {
+    Llm,
+    Vision,
+    VoiceAudio,
+    Embedding,
+}
+
+impl ModelKind {
+    fn badge(self) -> &'static str {
+        match self {
+            ModelKind::Llm => "LLM",
+            ModelKind::Vision => "VL",
+            ModelKind::VoiceAudio => "VOICE",
+            ModelKind::Embedding => "EMB",
+        }
+    }
+    fn color(self) -> Color32 {
+        match self {
+            ModelKind::Llm => Color32::from_rgb(56, 189, 248),
+            ModelKind::Vision => Color32::from_rgb(244, 63, 94),
+            ModelKind::VoiceAudio => Color32::from_rgb(52, 211, 153),
+            ModelKind::Embedding => Color32::from_rgb(251, 191, 36),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DiscoveredModel {
+    name: String,
+    path: String,
+    size_mb: u64,
+    kind: ModelKind,
+    mmproj_path: Option<String>,
+    mmproj_name: Option<String>,
+}
+
+#[derive(Clone)]
+struct CatalogModel {
+    name: &'static str,
+    size_gb: &'static str,
+    kind: ModelKind,
+    filename: &'static str,
+    mmproj_filename: Option<&'static str>,
+    url: &'static str,
+    mmproj_url: Option<&'static str>,
+}
+
+// Curated download catalog matching the user's real local_ai/models inventory.
+// Replace/add direct HuggingFace resolve URLs anytime; custom URL downloader is also built in.
+const MODEL_CATALOG: &[CatalogModel] = &[
+    CatalogModel { name: "Gemma 4 12B IT (Q4_K_M)", size_gb: "6.63 GB", kind: ModelKind::Llm, filename: "gemma-4-12b-it-Q4_K_M.gguf", mmproj_filename: None, url: "https://huggingface.co/models?search=gemma-4-12b-it-GGUF", mmproj_url: None },
+    CatalogModel { name: "Gemma 4 E4B IT (Q4_K_M)", size_gb: "4.64 GB", kind: ModelKind::Vision, filename: "gemma-4-E4B-it-Q4_K_M.gguf", mmproj_filename: Some("mmproj-gemma-4-E4B-it-F16.gguf"), url: "https://huggingface.co/models?search=gemma-4-E4B-it-GGUF", mmproj_url: Some("https://huggingface.co/models?search=mmproj-gemma-4-E4B-it") },
+    CatalogModel { name: "Gemma 2 2B IT (Q4_K_M)", size_gb: "1.59 GB", kind: ModelKind::Llm, filename: "gemma-2-2b-it-Q4_K_M.gguf", mmproj_filename: None, url: "https://huggingface.co/bartowski/gemma-2-2b-it-GGUF/resolve/main/gemma-2-2b-it-Q4_K_M.gguf", mmproj_url: None },
+    CatalogModel { name: "GLM-4.6V Flash (Q4_K_M)", size_gb: "5.74 GB", kind: ModelKind::Vision, filename: "GLM-4.6V-Flash-Q4_K_M.gguf", mmproj_filename: Some("mmproj-GLM-4.6V-Flash-BF16.gguf"), url: "https://huggingface.co/models?search=GLM-4.6V-Flash-GGUF", mmproj_url: Some("https://huggingface.co/models?search=mmproj-GLM-4.6V-Flash") },
+    CatalogModel { name: "Qwen3.5 9B (Q4_K_M)", size_gb: "5.29 GB", kind: ModelKind::Vision, filename: "Qwen3.5-9B-Q4_K_M.gguf", mmproj_filename: Some("mmproj-Qwen3.5-9B-BF16.gguf"), url: "https://huggingface.co/models?search=Qwen3.5-9B-GGUF", mmproj_url: Some("https://huggingface.co/models?search=mmproj-Qwen3.5-9B") },
+    CatalogModel { name: "Qwen3.5 9B Coder (Q4_K_M)", size_gb: "5.38 GB", kind: ModelKind::Vision, filename: "Qwen3.5-9B-Coder.Q4_K_M.gguf", mmproj_filename: Some("mmproj-Qwen3.5-9B-BF16.gguf"), url: "https://huggingface.co/models?search=Qwen3.5-9B-Coder-GGUF", mmproj_url: Some("https://huggingface.co/models?search=mmproj-Qwen3.5-9B") },
+    CatalogModel { name: "Qwen3.5 9B Abliterated (Q4_K_M)", size_gb: "5.24 GB", kind: ModelKind::Vision, filename: "Qwen3.5-9B-abliterated-Q4_K_M.gguf", mmproj_filename: Some("mmproj-Qwen3.5-9B-BF16.gguf"), url: "https://huggingface.co/models?search=Qwen3.5-9B-abliterated-GGUF", mmproj_url: Some("https://huggingface.co/models?search=mmproj-Qwen3.5-9B") },
+    CatalogModel { name: "Qwen3.5 4B (Q4_K_M)", size_gb: "2.55 GB", kind: ModelKind::Vision, filename: "Qwen3.5-4B-Q4_K_M.gguf", mmproj_filename: Some("mmproj-Qwen3.5-4B-BF16.gguf"), url: "https://huggingface.co/models?search=Qwen3.5-4B-GGUF", mmproj_url: Some("https://huggingface.co/models?search=mmproj-Qwen3.5-4B") },
+    CatalogModel { name: "Qwen3VL 4B Instruct (Q4_K_M)", size_gb: "2.33 GB", kind: ModelKind::Vision, filename: "Qwen3VL-4B-Instruct-Q4_K_M.gguf", mmproj_filename: Some("mmproj-Qwen3VL-4B-Instruct-F16.gguf"), url: "https://huggingface.co/models?search=Qwen3VL-4B-Instruct-GGUF", mmproj_url: Some("https://huggingface.co/models?search=mmproj-Qwen3VL-4B") },
+    CatalogModel { name: "Qwen3VL 2B Instruct (Q4_K_M)", size_gb: "1.03 GB", kind: ModelKind::Vision, filename: "Qwen3VL-2B-Instruct-Q4_K_M.gguf", mmproj_filename: Some("mmproj-Qwen3VL-2B-Instruct-F16.gguf"), url: "https://huggingface.co/models?search=Qwen3VL-2B-Instruct-GGUF", mmproj_url: Some("https://huggingface.co/models?search=mmproj-Qwen3VL-2B") },
+    CatalogModel { name: "Qwen2.5-VL 7B Instruct (Q4_K_M)", size_gb: "4.36 GB", kind: ModelKind::Vision, filename: "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf", mmproj_filename: Some("mmproj-Qwen2.5-VL-7B-Instruct-Q8_0.gguf"), url: "https://huggingface.co/models?search=Qwen2.5-VL-7B-Instruct-GGUF", mmproj_url: Some("https://huggingface.co/models?search=mmproj-Qwen2.5-VL-7B") },
+    CatalogModel { name: "Qwen2.5-VL 3B Instruct (Q4_K_M)", size_gb: "1.80 GB", kind: ModelKind::Vision, filename: "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf", mmproj_filename: Some("mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf"), url: "https://huggingface.co/models?search=Qwen2.5-VL-3B-Instruct-GGUF", mmproj_url: Some("https://huggingface.co/models?search=mmproj-Qwen2.5-VL-3B") },
+    CatalogModel { name: "UI-TARS 1.5 7B (Q4_K_M)", size_gb: "4.36 GB", kind: ModelKind::Vision, filename: "UI-TARS-1.5-7B.Q4_K_M.gguf", mmproj_filename: Some("UI-TARS-1.5-7B.mmproj-Q8_0.gguf"), url: "https://huggingface.co/models?search=UI-TARS-1.5-7B-GGUF", mmproj_url: Some("https://huggingface.co/models?search=UI-TARS-1.5-7B.mmproj") },
+    CatalogModel { name: "UI-TARS 2B SFT (Q4_K_M)", size_gb: "1.04 GB", kind: ModelKind::Vision, filename: "UI-TARS-2B-SFT-Q4_K_M.gguf", mmproj_filename: Some("mmproj-UI-TARS-2B-SFT-f16.gguf"), url: "https://huggingface.co/models?search=UI-TARS-2B-SFT-GGUF", mmproj_url: Some("https://huggingface.co/models?search=mmproj-UI-TARS-2B") },
+    CatalogModel { name: "SmolVLM2 2.2B Agentic GUI (Q4_K_M)", size_gb: "1.04 GB", kind: ModelKind::Vision, filename: "SmolVLM2-2.2B-Instruct-Agentic-GUI-Q4_K_M.gguf", mmproj_filename: Some("SmolVLM2-2.2B-Instruct-Agentic-GUI-mmproj-f16.gguf"), url: "https://huggingface.co/models?search=SmolVLM2-2.2B-Instruct-Agentic-GUI-GGUF", mmproj_url: Some("https://huggingface.co/models?search=SmolVLM2-2.2B-Instruct-Agentic-GUI-mmproj") },
+    CatalogModel { name: "Qwen2.5-Coder 14B Abliterated (Q4_K_M)", size_gb: "8.37 GB", kind: ModelKind::Llm, filename: "Qwen2.5-Coder-14B-Instruct-abliterated-Q4_K_M.gguf", mmproj_filename: None, url: "https://huggingface.co/models?search=Qwen2.5-Coder-14B-Instruct-abliterated-GGUF", mmproj_url: None },
+    CatalogModel { name: "Qwen2.5-Coder 7B Instruct (Q4_K_M)", size_gb: "4.36 GB", kind: ModelKind::Llm, filename: "qwen2.5-coder-7b-instruct-q4_k_m.gguf", mmproj_filename: None, url: "https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/qwen2.5-coder-7b-instruct-q4_k_m.gguf", mmproj_url: None },
+    CatalogModel { name: "Qwen2.5-Coder 7B Abliterated (Q4_K_M)", size_gb: "4.36 GB", kind: ModelKind::Llm, filename: "Qwen2.5-Coder-7B-Instruct-abliterated-Q4_K_M.gguf", mmproj_filename: None, url: "https://huggingface.co/models?search=Qwen2.5-Coder-7B-Instruct-abliterated-GGUF", mmproj_url: None },
+    CatalogModel { name: "Qwen2.5-Coder 3B Instruct (Q8_0)", size_gb: "3.37 GB", kind: ModelKind::Llm, filename: "qwen2.5-coder-3b-instruct-q8_0.gguf", mmproj_filename: None, url: "https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q8_0.gguf", mmproj_url: None },
+    CatalogModel { name: "DeepSeek-R1-Distill-Qwen 1.5B (Q8_0)", size_gb: "1.76 GB", kind: ModelKind::Llm, filename: "DeepSeek-R1-Distill-Qwen-1.5B-Q8_0.gguf", mmproj_filename: None, url: "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-1.5B-Q8_0.gguf", mmproj_url: None },
+    CatalogModel { name: "Phi-3 Mini 4K Instruct (Q4_K_M)", size_gb: "2.23 GB", kind: ModelKind::Llm, filename: "Phi-3-mini-4k-instruct-Q4_K_M.gguf", mmproj_filename: None, url: "https://huggingface.co/microsoft/Phi-3-mini-4k-instruct-gguf/resolve/main/Phi-3-mini-4k-instruct-q4.gguf", mmproj_url: None },
+    CatalogModel { name: "Spark-X2.6 4B (Q4_K_M)", size_gb: "2.42 GB", kind: ModelKind::Llm, filename: "Spark-X2.6-4B.Q4_K_M.gguf", mmproj_filename: None, url: "https://huggingface.co/models?search=Spark-X2.6-4B-GGUF", mmproj_url: None },
+    CatalogModel { name: "Qwen2 1.5B Instruct (Q4_K_M)", size_gb: "0.92 GB", kind: ModelKind::Llm, filename: "qwen2-1_5b-instruct-q4_k_m.gguf", mmproj_filename: None, url: "https://huggingface.co/Qwen/Qwen2-1.5B-Instruct-GGUF/resolve/main/qwen2-1_5b-instruct-q4_k_m.gguf", mmproj_url: None },
+    CatalogModel { name: "TinyLlama 1.1B Chat v1.0 (Q4_K_M)", size_gb: "0.62 GB", kind: ModelKind::Llm, filename: "tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf", mmproj_filename: None, url: "https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf", mmproj_url: None },
+    CatalogModel { name: "ACE-Step 5Hz LM 1.7B (Q8_0)", size_gb: "1.84 GB", kind: ModelKind::VoiceAudio, filename: "acestep-5Hz-lm-1.7B-Q8_0.gguf", mmproj_filename: None, url: "https://huggingface.co/models?search=acestep-5Hz-lm-1.7B-GGUF", mmproj_url: None },
+    CatalogModel { name: "ACE-Step v1.5 Turbo (Q4_K_M)", size_gb: "1.35 GB", kind: ModelKind::VoiceAudio, filename: "acestep-v15-turbo-Q4_K_M.gguf", mmproj_filename: None, url: "https://huggingface.co/models?search=acestep-v15-turbo-GGUF", mmproj_url: None },
+    CatalogModel { name: "Whisper Base (ggml-base.bin)", size_gb: "0.14 GB", kind: ModelKind::VoiceAudio, filename: "ggml-base.bin", mmproj_filename: None, url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin", mmproj_url: None },
+    CatalogModel { name: "Audio VAE (vae-BF16.gguf)", size_gb: "0.31 GB", kind: ModelKind::VoiceAudio, filename: "vae-BF16.gguf", mmproj_filename: None, url: "https://huggingface.co/models?search=vae-BF16.gguf", mmproj_url: None },
+    CatalogModel { name: "Qwen3 Embedding 0.6B (Q8_0)", size_gb: "0.73 GB", kind: ModelKind::Embedding, filename: "Qwen3-Embedding-0.6B-Q8_0.gguf", mmproj_filename: None, url: "https://huggingface.co/models?search=Qwen3-Embedding-0.6B-GGUF", mmproj_url: None },
+];
+
+#[derive(Clone)]
 struct ChatMessage {
     is_user: bool,
     text: String,
     meta: String,
+}
+
+#[derive(Clone)]
+struct ChatSession {
+    id: u64,
+    title: String,
+    pinned: bool,
+    messages: Vec<ChatMessage>,
+}
+
+enum InferEvent {
+    Done(String),
+    Error(String),
+}
+
+enum EngineEvent {
+    Status(String),
+    Done(String),
 }
 
 struct ForgeApp {
@@ -512,11 +622,41 @@ struct ForgeApp {
 
     do_live_task: String,
     do_live_status: String,
+    do_live_settings_open: bool,
+    do_live_show_all_models: bool,
+    do_live_auto_mmproj: bool,
 
     prompt: String,
     messages: Vec<ChatMessage>,
+    sessions: Vec<ChatSession>,
+    active_session_id: Option<u64>,
+    next_session_id: u64,
     history: Vec<(String, bool)>,
     history_q: String,
+
+    // Live inference & local llama-server process
+    is_generating: bool,
+    gen_started: Option<Instant>,
+    gen_cancel: Arc<AtomicBool>,
+    infer_rx: Option<mpsc::Receiver<InferEvent>>,
+    llama_proc: Option<Child>,
+    llama_status: String,
+    llama_running: bool,
+
+    // Scanned local models & voice picker
+    scanned_models: Vec<DiscoveredModel>,
+    voice_model_idx: usize,
+    custom_gguf_path: String,
+    scan_status: String,
+
+    // Downloads & engine installer/updater
+    download_filter: usize, // 0=All, 1=LLM, 2=Vision, 3=Voice, 4=Embedding
+    custom_dl_url: String,
+    custom_dl_filename: String,
+    engine_status: String,
+    llama_ver: String,
+    audio_ver: String,
+    engine_rx: Option<mpsc::Receiver<EngineEvent>>,
 
     exts: Vec<(&'static str, &'static str, bool)>,
     skills: Vec<(&'static str, &'static str, &'static str)>,
@@ -663,10 +803,34 @@ impl Default for ForgeApp {
             auto_purge_exit: false,
             do_live_task: String::new(),
             do_live_status: "Ready · Actions: click, right-click, double-click, scroll, type · Esc to stop".to_string(),
+            do_live_settings_open: false,
+            do_live_show_all_models: false,
+            do_live_auto_mmproj: true,
             prompt: String::new(),
             messages: Vec::new(),
+            sessions: Vec::new(),
+            active_session_id: None,
+            next_session_id: 1,
             history: Vec::new(),
             history_q: String::new(),
+            is_generating: false,
+            gen_started: None,
+            gen_cancel: Arc::new(AtomicBool::new(false)),
+            infer_rx: None,
+            llama_proc: None,
+            llama_status: "Stopped".to_string(),
+            llama_running: false,
+            scanned_models: Vec::new(),
+            voice_model_idx: 0,
+            custom_gguf_path: String::new(),
+            scan_status: "No folder scanned yet".to_string(),
+            download_filter: 0,
+            custom_dl_url: String::new(),
+            custom_dl_filename: String::new(),
+            engine_status: "Ready to check / install engines".to_string(),
+            llama_ver: "Not checked".to_string(),
+            audio_ver: "Not checked".to_string(),
+            engine_rx: None,
             exts: vec![
                 ("Linux Sandbox Runner", "AI-only isolated execution with Zig+Rust guards", true),
                 ("File Creator", "Generates clean outputs; zero auto-touch host files", true),
@@ -820,18 +984,271 @@ impl ForgeApp {
 
     fn enter_do_live(&mut self, ctx: &egui::Context) {
         self.mode = AppMode::DoLive;
+        self.do_live_settings_open = false;
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(560.0, 92.0)));
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(780.0, 152.0)));
-        self.do_live_status = "Floating native bar active · Press Esc or switch mode to restore".to_string();
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(680.0, 108.0)));
+        self.do_live_status = "Floating Do Live bar active · Esc to restore".to_string();
     }
 
     fn exit_do_live(&mut self, ctx: &egui::Context, next_mode: AppMode) {
         self.mode = next_mode;
+        self.do_live_settings_open = false;
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
         ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(820.0, 560.0)));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1360.0, 860.0)));
         self.toast_msg = format!("Do Live stopped · Switched to {}", next_mode.label());
+    }
+
+    fn current_model_display(&self) -> String {
+        if !self.scanned_models.is_empty() {
+            let idx = self.selected_model_idx.min(self.scanned_models.len() - 1);
+            return self.scanned_models[idx].name.clone();
+        }
+        MODELS[self.selected_model_idx.min(MODELS.len() - 1)].0.to_string()
+    }
+
+    fn current_model_path(&self) -> Option<String> {
+        if !self.custom_gguf_path.trim().is_empty() && Path::new(self.custom_gguf_path.trim()).exists() {
+            return Some(self.custom_gguf_path.trim().to_string());
+        }
+        if !self.scanned_models.is_empty() {
+            let idx = self.selected_model_idx.min(self.scanned_models.len() - 1);
+            return Some(self.scanned_models[idx].path.clone());
+        }
+        None
+    }
+
+    fn current_mmproj_path(&self) -> Option<String> {
+        if !self.scanned_models.is_empty() {
+            let idx = self.selected_model_idx.min(self.scanned_models.len() - 1);
+            return self.scanned_models[idx].mmproj_path.clone();
+        }
+        None
+    }
+
+    fn scan_models_now(&mut self) {
+        let dir = self.models_dir.trim().to_string();
+        if dir.is_empty() {
+            self.scan_status = "Select a models folder first".to_string();
+            return;
+        }
+        let models = scan_models_recursive(&dir);
+        let mm_paired = models.iter().filter(|m| m.mmproj_path.is_some()).count();
+        let voice_cnt = models.iter().filter(|m| m.kind == ModelKind::VoiceAudio).count();
+        let total = models.len();
+        self.scanned_models = models;
+        if total > 0 {
+            self.selected_model_idx = self.selected_model_idx.min(total - 1);
+            self.model_mb = self.scanned_models[self.selected_model_idx].size_mb.max(256);
+            if let Some((vi, _)) = self.scanned_models.iter().enumerate().find(|(_, m)| m.kind == ModelKind::Vision) {
+                self.vl_model_idx = vi;
+            }
+            self.voice_model_idx = 0;
+        }
+        self.scan_status = format!("Found {} models ({} with mmproj, {} voice/audio)", total, mm_paired, voice_cnt);
+        self.toast_msg = self.scan_status.clone();
+    }
+
+    fn sync_active_session(&mut self) {
+        if let Some(id) = self.active_session_id {
+            if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+                s.messages = self.messages.clone();
+            }
+        }
+    }
+
+    fn new_chat_session(&mut self) {
+        self.sync_active_session();
+        self.messages.clear();
+        self.active_session_id = None;
+        self.panel = Panel::Chat;
+    }
+
+    fn open_session(&mut self, id: u64) {
+        self.sync_active_session();
+        if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
+            self.messages = s.messages.clone();
+            self.active_session_id = Some(id);
+            self.panel = Panel::Chat;
+        }
+    }
+
+    fn delete_session(&mut self, id: u64) {
+        self.sessions.retain(|s| s.id != id);
+        if self.active_session_id == Some(id) {
+            self.active_session_id = None;
+            self.messages.clear();
+        }
+    }
+
+    fn stop_llama_server(&mut self) {
+        if let Some(mut child) = self.llama_proc.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.llama_running = false;
+        self.llama_status = "Stopped".to_string();
+        self.toast_msg = "llama-server stopped".to_string();
+    }
+
+    fn start_llama_server(&mut self, force_mmproj: bool) {
+        let Some(model_path) = self.current_model_path() else {
+            self.llama_status = "No .gguf model selected — scan your folder or pick a .gguf".to_string();
+            self.toast_msg = self.llama_status.clone();
+            return;
+        };
+        let Some(bin) = find_engine_binary("llama-server") else {
+            self.llama_status = "llama-server not installed — open Downloads & Engines to install".to_string();
+            self.toast_msg = self.llama_status.clone();
+            return;
+        };
+        self.stop_llama_server();
+        let port = parse_server_port(&self.server_url);
+        let mut cmd = Command::new(&bin);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.arg("-m")
+            .arg(&model_path)
+            .arg("-c")
+            .arg(self.ctx_tokens.to_string())
+            .arg("-ngl")
+            .arg(self.gpu_layers.to_string())
+            .arg("-t")
+            .arg(self.cpu_threads.to_string())
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if (force_mmproj || self.do_live_auto_mmproj || self.mode == AppMode::DoLive) {
+            if let Some(mm) = self.current_mmproj_path() {
+                cmd.arg("--mmproj").arg(mm);
+            }
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                self.llama_proc = Some(child);
+                self.llama_running = true;
+                let model_name = Path::new(&model_path).file_name().and_then(|s| s.to_str()).unwrap_or("model");
+                self.llama_status = format!("Running {} on :{}", model_name, port);
+                self.toast_msg = self.llama_status.clone();
+            }
+            Err(e) => {
+                self.llama_running = false;
+                self.llama_status = format!("Failed to start llama-server: {}", e);
+                self.toast_msg = self.llama_status.clone();
+            }
+        }
+    }
+
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.infer_rx {
+            match rx.try_recv() {
+                Ok(InferEvent::Done(reply)) => {
+                    self.is_generating = false;
+                    self.gen_started = None;
+                    self.infer_rx = None;
+                    self.messages.push(ChatMessage {
+                        is_user: false,
+                        text: reply,
+                        meta: format!("{} · {}", self.current_model_display(), self.mode.label().to_uppercase()),
+                    });
+                    self.sync_active_session();
+                }
+                Ok(InferEvent::Error(err)) => {
+                    self.is_generating = false;
+                    self.gen_started = None;
+                    self.infer_rx = None;
+                    self.messages.push(ChatMessage {
+                        is_user: false,
+                        text: err,
+                        meta: "ENGINE STATUS".to_string(),
+                    });
+                    self.sync_active_session();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(60));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.is_generating = false;
+                    self.gen_started = None;
+                    self.infer_rx = None;
+                }
+            }
+        }
+        if let Some(rx) = &self.engine_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(EngineEvent::Status(msg)) => {
+                        self.engine_status = msg;
+                        ctx.request_repaint_after(Duration::from_millis(100));
+                    }
+                    Ok(EngineEvent::Done(msg)) => {
+                        self.engine_status = msg.clone();
+                        self.toast_msg = msg;
+                        self.engine_rx = None;
+                        self.refresh_engine_versions();
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(100));
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.engine_rx = None;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn refresh_engine_versions(&mut self) {
+        self.llama_ver = probe_engine_version("llama-server");
+        self.audio_ver = probe_engine_version("whisper-cli");
+        if self.audio_ver == "Not installed" {
+            self.audio_ver = probe_engine_version("audio-cli");
+        }
+    }
+
+    fn install_or_update_engine(&mut self, which: &'static str) {
+        let (tx, rx) = mpsc::channel();
+        self.engine_rx = Some(rx);
+        self.engine_status = format!("Checking latest stable release for {}...", which);
+        thread::spawn(move || {
+            let msg = install_engine_blocking(which, &tx);
+            let _ = tx.send(EngineEvent::Done(msg));
+        });
+    }
+
+    fn start_model_download(&mut self, filename: String, url: String, mmproj: Option<(String, String)>) {
+        if self.models_dir.trim().is_empty() {
+            self.engine_status = "Set your Models Folder Path in Settings first!".to_string();
+            self.toast_msg = self.engine_status.clone();
+            return;
+        }
+        let dir = self.models_dir.trim().to_string();
+        let (tx, rx) = mpsc::channel();
+        self.engine_rx = Some(rx);
+        self.engine_status = format!("Downloading {}...", filename);
+        thread::spawn(move || {
+            let res = download_file_blocking(&url, &dir, &filename, &tx);
+            if let Some((mm_name, mm_url)) = mmproj {
+                if !mm_url.contains("?search=") {
+                    let _ = tx.send(EngineEvent::Status(format!("Downloading paired mmproj {}...", mm_name)));
+                    let _ = download_file_blocking(&mm_url, &dir, &mm_name, &tx);
+                }
+            }
+            let _ = tx.send(EngineEvent::Done(res));
+        });
     }
 
     fn send_prompt_text(&mut self, text: String) {
@@ -896,55 +1313,62 @@ impl ForgeApp {
             }
         }
 
-        let perm_label = match self.perm_mode {
-            PermissionMode::Manual => "Manual",
-            PermissionMode::SafeAuto => "Safe Auto",
-            PermissionMode::FullAuto => "Full Auto",
-        };
-        let reply = if self.thinking_on {
-            format!(
-                "Ready on {} ({}, {}) using {}.\nReasoning budget: {} ({} tokens) · Permission: {} · Sandbox Internet: {}.\n\nConnect your local inference endpoint at {} to stream live model responses.",
-                MODELS[self.selected_model_idx].0,
-                BACKENDS[self.backend_idx],
-                QUANT_FORMATS[self.quant_idx],
-                COMPUTE_DEVICES[self.device_idx],
-                self.effort.label(),
-                self.effort.budget(),
-                perm_label,
-                if self.sandbox_net_on { "ON" } else { "OFF" },
-                self.server_url
-            )
+        if self.active_session_id.is_none() {
+            let id = self.next_session_id;
+            self.next_session_id += 1;
+            let title: String = text.chars().take(34).collect();
+            self.sessions.insert(0, ChatSession {
+                id,
+                title,
+                pinned: false,
+                messages: self.messages.clone(),
+            });
+            self.active_session_id = Some(id);
         } else {
-            format!(
-                "Fast Mode response queued on {} · {} · Context {} tokens.\nEndpoint: {}",
-                BACKENDS[self.backend_idx],
-                COMPUTE_DEVICES[self.device_idx],
-                self.ctx_tokens,
-                self.server_url
-            )
-        };
+            self.sync_active_session();
+        }
+
+        let model_name = self.current_model_display();
+        let url = self.server_url.clone();
+        let temp = self.temperature;
+        let max_tok = self.max_tokens;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.gen_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.infer_rx = Some(rx);
+        self.is_generating = true;
+        self.gen_started = Some(Instant::now());
+
+        let prompt_for_api = text.clone();
+        let api_model = model_name.clone();
+        thread::spawn(move || {
+            match call_llama_chat(&url, &api_model, &prompt_for_api, temp, max_tok) {
+                Ok(ans) => {
+                    if !cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(InferEvent::Done(ans));
+                    }
+                }
+                Err(err) => {
+                    if !cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(InferEvent::Error(err));
+                    }
+                }
+            }
+        });
+
         self.sandbox_steps.push(SandboxStep {
-            cmd: format!("run --model \"{}\" --ctx {} --mode {}", MODELS[self.selected_model_idx].0, self.ctx_tokens, self.mode.label().to_lowercase()),
+            cmd: format!("run --model \"{}\" --ctx {} --mode {}", model_name, self.ctx_tokens, self.mode.label().to_lowercase()),
             output: vec![
                 format!("prompt  : {}", text.chars().take(64).collect::<String>()),
+                format!("endpoint: {}", self.server_url),
                 format!("backend : {}", BACKENDS[self.backend_idx]),
-                format!("device  : {}", COMPUTE_DEVICES[self.device_idx]),
                 format!("net     : {}", if self.sandbox_net_on { "ON" } else { "OFF (air-gapped)" }),
-                "status  : dispatched cleanly".to_string(),
+                "status  : waiting for llama-server response".to_string(),
             ],
             tag: "RUN".to_string(),
             timestamp: "live".to_string(),
         });
         self.sandbox_step_idx = self.sandbox_steps.len().saturating_sub(1);
-        self.messages.push(ChatMessage {
-            is_user: false,
-            text: reply,
-            meta: format!(
-                "{} · {}",
-                self.mode.label().to_uppercase(),
-                if self.thinking_on { self.effort.label().to_uppercase() } else { "FAST".to_string() }
-            ),
-        });
     }
 
     fn send_prompt(&mut self) {
@@ -1004,19 +1428,37 @@ impl ForgeApp {
 
 
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 fn pick_folder_native() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         let out = std::process::Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-STA",
                 "-Command",
-                "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select SPS Forge Agentic Working Folder'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }",
+                "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description='Select Folder'; if($d.ShowDialog() -eq 'OK'){Write-Output $d.SelectedPath}",
             ])
             .output()
             .ok()?;
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if s.is_empty() { None } else { Some(s) }
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if p.is_empty() { None } else { Some(p) }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title=Select Folder"])
+            .output()
+            .ok()?;
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if p.is_empty() { None } else { Some(p) }
     }
     #[cfg(target_os = "macos")]
     {
@@ -1024,18 +1466,381 @@ fn pick_folder_native() -> Option<String> {
             .args(["-e", "POSIX path of (choose folder with prompt \"Select SPS Forge Working Folder\")"])
             .output()
             .ok()?;
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if s.is_empty() { None } else { Some(s) }
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if p.is_empty() { None } else { Some(p) }
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+}
+
+fn pick_gguf_native() -> Option<String> {
+    #[cfg(target_os = "windows")]
     {
-        let out = std::process::Command::new("zenity")
-            .args(["--file-selection", "--directory", "--title=Select SPS Forge Working Folder"])
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-STA",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.OpenFileDialog; $f.Filter='GGUF Models (*.gguf)|*.gguf|All Files (*.*)|*.*'; if($f.ShowDialog() -eq 'OK'){Write-Output $f.FileName}",
+            ])
             .output()
             .ok()?;
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if s.is_empty() { None } else { Some(s) }
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if p.is_empty() { None } else { Some(p) }
     }
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("zenity")
+            .args(["--file-selection", "--title=Select GGUF Model", "--file-filter=*.gguf"])
+            .output()
+            .ok()?;
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if p.is_empty() { None } else { Some(p) }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("osascript")
+            .args(["-e", "POSIX path of (choose file with prompt \"Select GGUF Model\")"])
+            .output()
+            .ok()?;
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if p.is_empty() { None } else { Some(p) }
+    }
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return; };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_files_recursive(&p, out);
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+}
+
+fn is_mmproj_file(name_lower: &str) -> bool {
+    name_lower.contains("mmproj")
+}
+
+fn normalize_stem(name: &str) -> String {
+    let mut s = name.to_lowercase();
+    for ext in [".gguf", ".bin", ".onnx", ".safetensors", ".pt", ".pth"] {
+        if let Some(stripped) = s.strip_suffix(ext) {
+            s = stripped.to_string();
+        }
+    }
+    s = s.replace("mmproj-", "").replace(".mmproj-", "-").replace("-mmproj-", "-");
+    for suf in ["-q4_k_m", ".q4_k_m", "-q4_k_s", "-q8_0", ".q8_0", "-q5_k_m", "-q6_k", "-f16", "-bf16", "-abliterated", "-coder", ".coder", "-instruct"] {
+        s = s.replace(suf, "");
+    }
+    s.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+fn classify_model(name_lower: &str, has_mmproj: bool) -> ModelKind {
+    if name_lower.starts_with("ggml-")
+        || name_lower.contains("whisper")
+        || name_lower.contains("acestep")
+        || name_lower.contains("audio")
+        || name_lower.contains("tts")
+        || name_lower.contains("stt")
+        || name_lower.contains("kokoro")
+        || name_lower.contains("piper")
+        || name_lower.starts_with("vae-")
+    {
+        return ModelKind::VoiceAudio;
+    }
+    if name_lower.contains("embedding") || name_lower.contains("bge-") || name_lower.contains("minilm") {
+        return ModelKind::Embedding;
+    }
+    if has_mmproj
+        || name_lower.contains("vl")
+        || name_lower.contains("ui-tars")
+        || name_lower.contains("smolvlm")
+        || name_lower.contains("glm-4.6v")
+        || name_lower.contains("gemma-4-e4b")
+        || name_lower.contains("llava")
+    {
+        return ModelKind::Vision;
+    }
+    ModelKind::Llm
+}
+
+fn scan_models_recursive(dir_str: &str) -> Vec<DiscoveredModel> {
+    let mut files = Vec::new();
+    collect_files_recursive(Path::new(dir_str), &mut files);
+
+    let exts = ["gguf", "bin", "onnx", "pt", "pth", "safetensors"];
+    let mut mmprojs: Vec<(String, String, String)> = Vec::new(); // (norm_key, name, path)
+    let mut raw_models: Vec<(String, String, u64)> = Vec::new(); // (name, path, size_mb)
+
+    for p in files {
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+        if !exts.contains(&ext.as_str()) {
+            continue;
+        }
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let name_lower = name.to_lowercase();
+        let path_str = p.to_string_lossy().to_string();
+        let size_mb = fs::metadata(&p).map(|m| m.len() / (1024 * 1024)).unwrap_or(0);
+        if is_mmproj_file(&name_lower) {
+            mmprojs.push((normalize_stem(&name), name, path_str));
+        } else {
+            raw_models.push((name, path_str, size_mb));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (name, path, size_mb) in raw_models {
+        let key = normalize_stem(&name);
+        let paired = mmprojs.iter().find(|(mk, _, _)| {
+            !mk.is_empty() && (key.contains(mk.as_str()) || mk.contains(key.as_str()))
+        });
+        let (mm_path, mm_name) = match paired {
+            Some((_, mn, mp)) => (Some(mp.clone()), Some(mn.clone())),
+            None => (None, None),
+        };
+        let kind = classify_model(&name.to_lowercase(), mm_path.is_some());
+        out.push(DiscoveredModel {
+            name,
+            path,
+            size_mb,
+            kind,
+            mmproj_path: mm_path,
+            mmproj_name: mm_name,
+        });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+fn parse_server_port(url: &str) -> u16 {
+    let trimmed = url.trim().trim_start_matches("http://").trim_start_matches("https://");
+    let host_port = trimmed.split('/').next().unwrap_or("127.0.0.1:8080");
+    host_port
+        .split(':')
+        .nth(1)
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(8080)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn extract_json_content(body: &str) -> Option<String> {
+    let key = "\"content\":";
+    let start = body.find(key)? + key.len();
+    let rest = body[start..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let mut chars = rest[1..].chars();
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else if ch == '"' {
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn call_llama_chat(server_url: &str, model: &str, prompt: &str, temp: f32, max_tokens: u32) -> Result<String, String> {
+    let port = parse_server_port(server_url);
+    let addr = format!("127.0.0.1:{}", port);
+    let mut stream = TcpStream::connect(&addr).map_err(|_| {
+        format!(
+            "Could not connect to llama-server at http://{}.\n\nClick 'Start Server' in Settings → Engine (or in the Do Live bar) after selecting your .gguf model. If llama.cpp is not installed yet, open Downloads & Engines to install it.",
+            addr
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let body = format!(
+        "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}],\"temperature\":{:.2},\"max_tokens\":{},\"stream\":false}}",
+        json_escape(model),
+        json_escape(prompt),
+        temp,
+        max_tokens
+    );
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        addr,
+        body.len(),
+        body
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| format!("Failed sending prompt: {}", e))?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).map_err(|e| format!("Failed reading response: {}", e))?;
+    let json_body = resp.split("\r\n\r\n").nth(1).unwrap_or(&resp);
+    if let Some(content) = extract_json_content(json_body) {
+        Ok(content)
+    } else {
+        Err(format!("Server responded, but no message content was found:\n{}", json_body.chars().take(300).collect::<String>()))
+    }
+}
+
+fn find_engine_binary(name: &str) -> Option<PathBuf> {
+    let exe = if cfg!(target_os = "windows") {
+        format!("{}.exe", name)
+    } else {
+        name.to_string()
+    };
+    if let Ok(out) = Command::new(if cfg!(target_os = "windows") { "where" } else { "which" })
+        .arg(&exe)
+        .output()
+    {
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string();
+            if !line.is_empty() {
+                return Some(PathBuf::from(line));
+            }
+        }
+    }
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+    let candidates = [
+        PathBuf::from(&home).join(".sps-forge").join("engines").join(&exe),
+        PathBuf::from(&home).join(".sps-forge").join("engines").join("llama.cpp").join(&exe),
+        PathBuf::from(&home).join(".sps-forge").join("engines").join("audio.cpp").join(&exe),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
+fn probe_engine_version(name: &str) -> String {
+    let Some(bin) = find_engine_binary(name) else {
+        return "Not installed".to_string();
+    };
+    match Command::new(bin).arg("--version").output() {
+        Ok(out) => {
+            let s = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            s.lines().next().unwrap_or("Installed").chars().take(36).collect()
+        }
+        Err(_) => "Installed".to_string(),
+    }
+}
+
+fn install_engine_blocking(which: &str, tx: &mpsc::Sender<EngineEvent>) -> String {
+    let _ = tx.send(EngineEvent::Status(format!("Installing / updating latest stable {}...", which)));
+    #[cfg(target_os = "windows")]
+    {
+        let pkg = if which == "llama.cpp" {
+            "winget install --id ggml.llamacpp --accept-source-agreements --accept-package-agreements --upgrade"
+        } else {
+            "Write-Output 'audio.cpp / whisper.cpp check complete — download binary from github.com/ggerganov/whisper.cpp/releases/latest into %USERPROFILE%\.sps-forge\engines'"
+        };
+        use std::os::windows::process::CommandExt;
+        match Command::new("powershell").creation_flags(CREATE_NO_WINDOW).args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", pkg]).output() {
+            Ok(out) => {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if out.status.success() {
+                    if s.is_empty() { format!("{} install/update completed!", which) } else { s.lines().last().unwrap_or("Done").to_string() }
+                } else {
+                    format!("{} update exited with status {:?}", which, out.status.code())
+                }
+            }
+            Err(e) => format!("Failed launching installer for {}: {}", which, e),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let cmd = if which == "llama.cpp" {
+            "brew install llama.cpp || echo 'Download llama.cpp release from github.com/ggml-org/llama.cpp/releases/latest'"
+        } else {
+            "brew install whisper-cpp || echo 'Download whisper.cpp / audio.cpp from github.com/ggerganov/whisper.cpp/releases/latest'"
+        };
+        match Command::new("sh").args(["-c", cmd]).output() {
+            Ok(out) => String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or("Finished").to_string(),
+            Err(e) => format!("Failed launching installer for {}: {}", which, e),
+        }
+    }
+}
+
+fn download_file_blocking(url: &str, dir: &str, filename: &str, tx: &mpsc::Sender<EngineEvent>) -> String {
+    if url.contains("?search=") {
+        return format!("{} needs a direct .gguf URL — paste it in 'Custom .gguf URL' below or open {}", filename, url);
+    }
+    let target = Path::new(dir).join(filename);
+    let _ = fs::create_dir_all(dir);
+    let _ = tx.send(EngineEvent::Status(format!("Downloading {} -> {}...", filename, dir)));
+    let res = Command::new("curl")
+        .args(["-L", "--fail", "-o", target.to_string_lossy().as_ref(), url])
+        .output();
+    match res {
+        Ok(out) if out.status.success() => format!("Downloaded {} successfully!", filename),
+        Ok(out) => format!("Download failed for {} (exit {:?})", filename, out.status.code()),
+        Err(e) => format!("Could not run curl: {}", e),
+    }
+}
+
+fn run_voice_generate_blocking(model_path: &str, model_name: &str, text: &str, lang: &str, out_wav: &Path, tx: &mpsc::Sender<EngineEvent>) -> String {
+    let _ = tx.send(EngineEvent::Status(format!("Running {} ({})...", model_name, lang)));
+    let bin = find_engine_binary("audio-cli")
+        .or_else(|| find_engine_binary("acestep-cli"))
+        .or_else(|| find_engine_binary("whisper-cli"));
+    let Some(bin_path) = bin else {
+        return "audio.cpp / acestep-cli / whisper-cli is not installed yet. Click 'Install audio.cpp' or open Downloads & Engines to install it.".to_string();
+    };
+    let mut cmd = Command::new(&bin_path);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.arg("-m")
+        .arg(model_path)
+        .arg("-p")
+        .arg(text)
+        .arg("-o")
+        .arg(out_wav);
+    match cmd.output() {
+        Ok(out) if out.status.success() => format!("Generated audio saved to {}", out_wav.to_string_lossy()),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            format!("Voice engine exited {:?}: {}", out.status.code(), err.lines().next().unwrap_or("check audio.cpp flags"))
+        }
+        Err(e) => format!("Failed launching voice engine: {}", e),
+    }
+}
+
+fn draw_send_icon(painter: &Painter, center: Pos2, r: f32, color: Color32) {
+    let st = Stroke::new(2.0_f32, color);
+    painter.line_segment([Pos2::new(center.x, center.y + r * 0.55), Pos2::new(center.x, center.y - r * 0.55)], st);
+    painter.line_segment([Pos2::new(center.x - r * 0.45, center.y - r * 0.08), Pos2::new(center.x, center.y - r * 0.55)], st);
+    painter.line_segment([Pos2::new(center.x + r * 0.45, center.y - r * 0.08), Pos2::new(center.x, center.y - r * 0.55)], st);
+}
+
+fn draw_stop_icon(painter: &Painter, center: Pos2, r: f32, color: Color32) {
+    let sq = Rect::from_center_size(center, Vec2::splat(r * 0.95));
+    painter.rect_filled(sq, Rounding::same(2.0), color);
 }
 
 fn fnv1a_64(data: &[u8]) -> u64 {
@@ -1244,16 +2049,29 @@ fn draw_backdrop_glow(painter: &Painter, rect: Rect, t: ThemePack) {
 }
 
 fn draw_forge_logo(painter: &Painter, center: Pos2, radius: f32, t: ThemePack) {
-    painter.circle_filled(center, radius * 1.35, Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 28));
-    painter.circle_filled(center, radius, t.elevated);
-    painter.circle_stroke(center, radius, Stroke::new(2.0_f32, t.accent));
+    painter.circle_filled(center, radius * 1.42, Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 42));
+    painter.circle_filled(center, radius * 1.06, Color32::from_rgb(12, 18, 32));
+    painter.circle_stroke(center, radius * 1.06, Stroke::new((radius * 0.16).max(1.8), t.accent));
     let mut pts = Vec::with_capacity(6);
     for i in 0..6 {
         let angle = (i as f32) * std::f32::consts::TAU / 6.0 - std::f32::consts::FRAC_PI_2;
-        pts.push(Pos2::new(center.x + angle.cos() * (radius * 0.62), center.y + angle.sin() * (radius * 0.62)));
+        pts.push(Pos2::new(center.x + angle.cos() * (radius * 0.72), center.y + angle.sin() * (radius * 0.72)));
     }
-    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.8_f32, t.accent2)));
-    painter.circle_filled(center, radius * 0.18, t.accent2);
+    painter.add(egui::Shape::closed_line(pts, Stroke::new((radius * 0.12).max(1.4), t.accent2)));
+    // Crisp white/cyan "S" monogram inside
+    let s = radius * 0.34;
+    let st = Stroke::new((radius * 0.16).max(1.6), Color32::from_rgb(242, 248, 255));
+    let p1 = Pos2::new(center.x + s * 0.9, center.y - s * 0.95);
+    let p2 = Pos2::new(center.x - s * 0.9, center.y - s * 0.95);
+    let p3 = Pos2::new(center.x - s * 0.9, center.y);
+    let p4 = Pos2::new(center.x + s * 0.9, center.y);
+    let p5 = Pos2::new(center.x + s * 0.9, center.y + s * 0.95);
+    let p6 = Pos2::new(center.x - s * 0.9, center.y + s * 0.95);
+    painter.line_segment([p1, p2], st);
+    painter.line_segment([p2, p3], st);
+    painter.line_segment([p3, p4], st);
+    painter.line_segment([p4, p5], st);
+    painter.line_segment([p5, p6], st);
 }
 
 fn section_card<R>(ui: &mut egui::Ui, t: ThemePack, title: &str, subtitle: &str, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -1457,57 +2275,124 @@ impl eframe::App for ForgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
         self.handle_shortcuts(ctx);
+        self.poll_background(ctx);
         let t = self.theme();
 
-        // Floating Do Live Native Bar
+        // Compact Floating Do Live Native Bar (Skydive-style pill)
         if self.stage == 2 && self.mode == AppMode::DoLive {
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(t.surface).stroke(Stroke::new(1.5_f32, AppMode::DoLive.accent())).rounding(Rounding::same(14.0)).inner_margin(Margin::same(14.0)))
+                .frame(
+                    egui::Frame::none()
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.6_f32, AppMode::DoLive.accent()))
+                        .rounding(Rounding::same(16.0))
+                        .inner_margin(Margin::symmetric(12.0, 10.0)),
+                )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        pill_badge(ui, "● DO LIVE", AppMode::DoLive.accent());
+                        let (lr, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
+                        draw_forge_logo(ui.painter(), lr.center(), 9.0, t);
+                        pill_badge(ui, "DO LIVE", AppMode::DoLive.accent());
+                        let sel_lbl = self.current_model_display();
                         ComboBox::from_id_salt("dolive_vl_model")
-                            .width(210.0)
-                            .selected_text(format!("VL: {}", MODELS[self.vl_model_idx].0))
+                            .width(195.0)
+                            .selected_text(sel_lbl)
                             .show_ui(ui, |ui| {
-                                for (i, (mname, mb, is_vl)) in MODELS.iter().enumerate() {
-                                    let lbl = if *is_vl { format!("{}  [VL]", mname) } else { mname.to_string() };
-                                    if ui.selectable_label(self.vl_model_idx == i, lbl).clicked() {
-                                        self.vl_model_idx = i;
-                                        self.selected_model_idx = i;
-                                        self.model_mb = *mb;
-                                        self.do_live_status = format!("Active VL model: {} ({} MB)", mname, mb);
+                                if !self.scanned_models.is_empty() {
+                                    for (i, m) in self.scanned_models.iter().enumerate() {
+                                        if !self.do_live_show_all_models && m.kind != ModelKind::Vision {
+                                            continue;
+                                        }
+                                        let mm = if m.mmproj_path.is_some() { " [+mmproj]" } else { "" };
+                                        let lbl = format!("{} [{}]{}", m.name, m.kind.badge(), mm);
+                                        if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
+                                            self.selected_model_idx = i;
+                                            self.vl_model_idx = i;
+                                            self.model_mb = m.size_mb.max(256);
+                                            self.do_live_status = match &m.mmproj_name {
+                                                Some(mn) => format!("Loaded {} + {}", m.name, mn),
+                                                None => format!("Selected {}", m.name),
+                                            };
+                                        }
+                                    }
+                                } else {
+                                    for (i, (mname, mb, is_vl)) in MODELS.iter().enumerate() {
+                                        if !self.do_live_show_all_models && !*is_vl { continue; }
+                                        if ui.selectable_label(self.selected_model_idx == i, *mname).clicked() {
+                                            self.selected_model_idx = i;
+                                            self.vl_model_idx = i;
+                                            self.model_mb = *mb;
+                                        }
                                     }
                                 }
                             });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if accent_button(ui, "Show Window", t.accent, Vec2::new(112.0, 28.0)).clicked() {
+                            if accent_button(ui, "Restore", t.accent, Vec2::new(68.0, 26.0)).clicked() {
                                 self.exit_do_live(ctx, AppMode::Chat);
                             }
-                            for m in [AppMode::Chat, AppMode::Agent, AppMode::Think, AppMode::Voice] {
-                                if soft_button(ui, m.label(), t, Vec2::new(62.0, 28.0)).clicked() {
-                                    self.exit_do_live(ctx, m);
-                                }
+                            if soft_button(ui, if self.do_live_settings_open { "Hide" } else { "Opts" }, t, Vec2::new(48.0, 26.0)).clicked() {
+                                self.do_live_settings_open = !self.do_live_settings_open;
+                                let h = if self.do_live_settings_open { 216.0 } else { 108.0 };
+                                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(680.0, h)));
+                            }
+                            if soft_button(ui, if self.llama_running { "Stop Srv" } else { "Start Srv" }, t, Vec2::new(72.0, 26.0)).clicked() {
+                                if self.llama_running { self.stop_llama_server(); } else { self.start_llama_server(true); }
+                            }
+                            if soft_button(ui, if self.push_to_talk { "PTT" } else { "Mic" }, t, Vec2::new(44.0, 26.0)).clicked() {
+                                self.push_to_talk = !self.push_to_talk;
                             }
                         });
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let w = ui.available_width() - 108.0;
-                        ui.add(
+                        let w = ui.available_width() - 48.0;
+                        let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.do_live_task)
-                                .hint_text("Speak or type custom task for VL model (click, right-click, scroll, type)...")
+                                .hint_text("Type or speak command (click, scroll, type, inspect screen)...")
                                 .desired_width(w)
-                                .margin(Margin::symmetric(10.0, 8.0)),
+                                .margin(Margin::symmetric(10.0, 7.0)),
                         );
-                        if accent_button(ui, "Run Task", AppMode::DoLive.accent(), Vec2::new(96.0, 34.0)).clicked()
-                            && !self.do_live_task.trim().is_empty()
-                        {
-                            self.do_live_status = format!("Dispatched VL task: {}", self.do_live_task.trim());
+                        let (br, bresp) = ui.allocate_exact_size(Vec2::new(32.0, 32.0), Sense::click());
+                        ui.painter().circle_filled(br.center(), 15.0, if self.is_generating { Color32::from_rgb(244, 63, 94) } else { AppMode::DoLive.accent() });
+                        if self.is_generating {
+                            draw_stop_icon(ui.painter(), br.center(), 10.0, Color32::WHITE);
+                            if bresp.clicked() {
+                                self.gen_cancel.store(true, Ordering::Relaxed);
+                                self.is_generating = false;
+                                self.gen_started = None;
+                                self.infer_rx = None;
+                                self.do_live_status = "Stopped".to_string();
+                            }
+                        } else {
+                            draw_send_icon(ui.painter(), br.center(), 11.0, Color32::WHITE);
+                            if (bresp.clicked() || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))) && !self.do_live_task.trim().is_empty() {
+                                let tsk = self.do_live_task.clone();
+                                self.do_live_task.clear();
+                                self.do_live_status = format!("Running: {}", tsk.chars().take(48).collect::<String>());
+                                self.send_prompt_text(tsk);
+                            }
                         }
                     });
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(&self.do_live_status).size(11.5).color(t.muted));
+                    if self.do_live_settings_open {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut self.do_live_auto_mmproj, "Auto-load mmproj");
+                            ui.checkbox(&mut self.do_live_show_all_models, "Show all models");
+                            ui.label(RichText::new(format!("Server: {}", self.llama_status)).size(11.0).color(t.muted));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Perm:");
+                            for (pm, lbl) in [(PermissionMode::Manual, "Manual"), (PermissionMode::SafeAuto, "Safe"), (PermissionMode::FullAuto, "Full")] {
+                                if ui.selectable_label(self.perm_mode == pm, lbl).clicked() {
+                                    self.perm_mode = pm;
+                                }
+                            }
+                            ui.label("Endpoint:");
+                            ui.add(egui::TextEdit::singleline(&mut self.server_url).desired_width(160.0));
+                        });
+                        ui.label(RichText::new(&self.do_live_status).size(11.0).color(t.accent2));
+                    }
                 });
             self.draw_glow_cursor(ctx);
             return;
@@ -1748,11 +2633,11 @@ impl eframe::App for ForgeApp {
                             .stroke(Stroke::new(1.0_f32, t.border))
                             .rounding(Rounding::same(16.0));
                         if ui.add_sized([ui.available_width(), 34.0], new_btn).clicked() {
-                            self.messages.clear();
-                            self.panel = Panel::Chat;
+                            self.new_chat_session();
                         }
                         ui.add_space(10.0);
                         for (p, label) in [
+                            (Panel::Downloads, "Downloads & Engines"),
                             (Panel::Tools, "Tools"),
                             (Panel::Skills, "Skills"),
                             (Panel::Extensions, "Extensions"),
@@ -1778,13 +2663,32 @@ impl eframe::App for ForgeApp {
                         ui.add_space(14.0);
                         ui.label(RichText::new("CHATS").size(10.0).strong().color(t.muted));
                         ui.add_space(4.0);
-                        if self.history.is_empty() {
+                        if self.sessions.is_empty() {
                             ui.label(RichText::new("No recent chats").size(12.0).color(t.muted));
                         } else {
-                            for (title, _) in self.history.iter().take(6) {
-                                ui.label(RichText::new(title.as_str()).size(12.0).color(t.fg));
-                                ui.add_space(2.0);
+                            let mut open_id: Option<u64> = None;
+                            let mut del_id: Option<u64> = None;
+                            for s in self.sessions.iter().take(10) {
+                                let is_active = self.active_session_id == Some(s.id);
+                                ui.horizontal(|ui| {
+                                    let short: String = s.title.chars().take(19).collect();
+                                    let chat_btn = egui::Button::new(RichText::new(short).size(12.0).color(if is_active { t.accent } else { t.fg }))
+                                        .fill(if is_active { t.elevated } else { Color32::TRANSPARENT })
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(6.0));
+                                    if ui.add_sized([ui.available_width() - 24.0, 24.0], chat_btn).clicked() {
+                                        open_id = Some(s.id);
+                                    }
+                                    let del_btn = egui::Button::new(RichText::new("x").size(11.0).color(Color32::from_rgb(244, 63, 94)))
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE);
+                                    if ui.add_sized([20.0, 22.0], del_btn).on_hover_text("Delete chat").clicked() {
+                                        del_id = Some(s.id);
+                                    }
+                                });
                             }
+                            if let Some(id) = open_id { self.open_session(id); }
+                            if let Some(id) = del_id { self.delete_session(id); }
                         }
 
                         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -2000,18 +2904,30 @@ impl eframe::App for ForgeApp {
                         pill_badge(ui, self.mode.badge(), self.mode.accent());
                     }
                     ComboBox::from_id_salt("global_model_combo")
-                        .width(205.0)
-                        .selected_text(format!("Model: {}", MODELS[self.selected_model_idx].0))
+                        .width(220.0)
+                        .selected_text(format!("Model: {}", self.current_model_display().chars().take(24).collect::<String>()))
                         .show_ui(ui, |ui| {
-                            for (i, (mname, mb, is_vl)) in MODELS.iter().enumerate() {
-                                let lbl = if *is_vl { format!("{}  [VL]", mname) } else { mname.to_string() };
-                                if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
-                                    self.selected_model_idx = i;
-                                    self.model_mb = *mb;
-                                    if *is_vl {
-                                        self.vl_model_idx = i;
+                            if !self.scanned_models.is_empty() {
+                                for (i, m) in self.scanned_models.iter().enumerate() {
+                                    if m.kind == ModelKind::VoiceAudio || m.kind == ModelKind::Embedding { continue; }
+                                    let mm = if m.mmproj_path.is_some() { " [+mmproj]" } else { "" };
+                                    let lbl = format!("{} [{}]{} ({} MB)", m.name, m.kind.badge(), mm, m.size_mb);
+                                    if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
+                                        self.selected_model_idx = i;
+                                        self.model_mb = m.size_mb.max(256);
+                                        if m.kind == ModelKind::Vision { self.vl_model_idx = i; }
+                                        self.toast_msg = format!("Model: {} ({} MB)", m.name, m.size_mb);
                                     }
-                                    self.toast_msg = format!("Model: {} ({} MB)", mname, mb);
+                                }
+                            } else {
+                                for (i, (mname, mb, is_vl)) in MODELS.iter().enumerate() {
+                                    let lbl = if *is_vl { format!("{} [VL]", mname) } else { mname.to_string() };
+                                    if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
+                                        self.selected_model_idx = i;
+                                        self.model_mb = *mb;
+                                        if *is_vl { self.vl_model_idx = i; }
+                                        self.toast_msg = format!("Model: {} ({} MB)", mname, mb);
+                                    }
                                 }
                             }
                         });
@@ -2083,15 +2999,28 @@ impl eframe::App for ForgeApp {
                                     ui.add_space(14.0);
                                     ui.horizontal(|ui| {
                                         ComboBox::from_id_salt("goose_model_combo")
-                                            .width(175.0)
-                                            .selected_text(MODELS[self.selected_model_idx].0)
+                                            .width(195.0)
+                                            .selected_text(self.current_model_display().chars().take(24).collect::<String>())
                                             .show_ui(ui, |ui| {
-                                                for (i, (mname, mb, is_vl)) in MODELS.iter().enumerate() {
-                                                    let lbl = if *is_vl { format!("{} [VL]", mname) } else { mname.to_string() };
-                                                    if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
-                                                        self.selected_model_idx = i;
-                                                        self.model_mb = *mb;
-                                                        if *is_vl { self.vl_model_idx = i; }
+                                                if !self.scanned_models.is_empty() {
+                                                    for (i, m) in self.scanned_models.iter().enumerate() {
+                                                        if m.kind == ModelKind::VoiceAudio || m.kind == ModelKind::Embedding { continue; }
+                                                        let mm = if m.mmproj_path.is_some() { " [+mmproj]" } else { "" };
+                                                        let lbl = format!("{} [{}]{}", m.name, m.kind.badge(), mm);
+                                                        if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
+                                                            self.selected_model_idx = i;
+                                                            self.model_mb = m.size_mb.max(256);
+                                                            if m.kind == ModelKind::Vision { self.vl_model_idx = i; }
+                                                        }
+                                                    }
+                                                } else {
+                                                    for (i, (mname, mb, is_vl)) in MODELS.iter().enumerate() {
+                                                        let lbl = if *is_vl { format!("{} [VL]", mname) } else { mname.to_string() };
+                                                        if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
+                                                            self.selected_model_idx = i;
+                                                            self.model_mb = *mb;
+                                                            if *is_vl { self.vl_model_idx = i; }
+                                                        }
                                                     }
                                                 }
                                             });
@@ -2106,14 +3035,22 @@ impl eframe::App for ForgeApp {
                                             }
                                         }
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            let send_btn = egui::Button::new(RichText::new("↑").size(15.0).strong().color(if t.dark { Color32::WHITE } else { t.fg }))
-                                                .fill(t.elevated)
-                                                .stroke(Stroke::new(1.0_f32, t.border))
-                                                .rounding(Rounding::same(15.0));
-                                            if (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                                                || ui.add_sized([30.0, 30.0], send_btn).clicked()
-                                            {
-                                                self.send_prompt();
+                                            let (br, bresp) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::click());
+                                            let bg = if self.is_generating { Color32::from_rgb(244, 63, 94) } else { t.accent };
+                                            ui.painter().circle_filled(br.center(), 14.5, bg);
+                                            if self.is_generating {
+                                                draw_stop_icon(ui.painter(), br.center(), 10.0, Color32::WHITE);
+                                                if bresp.on_hover_text("Stop generation").clicked() {
+                                                    self.gen_cancel.store(true, Ordering::Relaxed);
+                                                    self.is_generating = false;
+                                                    self.gen_started = None;
+                                                    self.infer_rx = None;
+                                                }
+                                            } else {
+                                                draw_send_icon(ui.painter(), br.center(), 11.0, Color32::WHITE);
+                                                if (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) || bresp.on_hover_text("Send prompt").clicked() {
+                                                    self.send_prompt();
+                                                }
                                             }
                                             let think_btn = egui::Button::new(RichText::new(if self.thinking_on { "Think" } else { "Fast" }).size(11.0).color(if self.thinking_on { t.accent2 } else { t.muted }))
                                                 .fill(Color32::TRANSPARENT)
@@ -2184,6 +3121,13 @@ impl eframe::App for ForgeApp {
                                     });
                                     ui.add_space(10.0);
                                 }
+                                if self.is_generating {
+                                    let secs = self.gen_started.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
+                                    ui.horizontal(|ui| {
+                                        pill_badge(ui, "RUNNING", t.accent2);
+                                        ui.label(RichText::new(format!("Generating response from {}... ({:.1}s)", self.current_model_display(), secs)).size(12.0).color(t.muted));
+                                    });
+                                }
                             });
 
                         ui.add_space(8.0);
@@ -2203,27 +3147,48 @@ impl eframe::App for ForgeApp {
                                 ui.add_space(8.0);
                                 ui.horizontal(|ui| {
                                     ComboBox::from_id_salt("goose_chat_model")
-                                        .width(175.0)
-                                        .selected_text(MODELS[self.selected_model_idx].0)
+                                        .width(195.0)
+                                        .selected_text(self.current_model_display().chars().take(24).collect::<String>())
                                         .show_ui(ui, |ui| {
-                                            for (i, (mname, mb, is_vl)) in MODELS.iter().enumerate() {
-                                                let lbl = if *is_vl { format!("{} [VL]", mname) } else { mname.to_string() };
-                                                if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
-                                                    self.selected_model_idx = i;
-                                                    self.model_mb = *mb;
-                                                    if *is_vl { self.vl_model_idx = i; }
+                                            if !self.scanned_models.is_empty() {
+                                                for (i, m) in self.scanned_models.iter().enumerate() {
+                                                    if m.kind == ModelKind::VoiceAudio || m.kind == ModelKind::Embedding { continue; }
+                                                    let mm = if m.mmproj_path.is_some() { " [+mmproj]" } else { "" };
+                                                    let lbl = format!("{} [{}]{}", m.name, m.kind.badge(), mm);
+                                                    if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
+                                                        self.selected_model_idx = i;
+                                                        self.model_mb = m.size_mb.max(256);
+                                                        if m.kind == ModelKind::Vision { self.vl_model_idx = i; }
+                                                    }
+                                                }
+                                            } else {
+                                                for (i, (mname, mb, is_vl)) in MODELS.iter().enumerate() {
+                                                    let lbl = if *is_vl { format!("{} [VL]", mname) } else { mname.to_string() };
+                                                    if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
+                                                        self.selected_model_idx = i;
+                                                        self.model_mb = *mb;
+                                                        if *is_vl { self.vl_model_idx = i; }
+                                                    }
                                                 }
                                             }
                                         });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let send_btn = egui::Button::new(RichText::new("↑").size(15.0).strong().color(if t.dark { Color32::WHITE } else { t.fg }))
-                                            .fill(t.elevated)
-                                            .stroke(Stroke::new(1.0_f32, t.border))
-                                            .rounding(Rounding::same(15.0));
-                                        if (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                                            || ui.add_sized([30.0, 30.0], send_btn).clicked()
-                                        {
-                                            self.send_prompt();
+                                        let (br, bresp) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::click());
+                                        let bg = if self.is_generating { Color32::from_rgb(244, 63, 94) } else { t.accent };
+                                        ui.painter().circle_filled(br.center(), 14.5, bg);
+                                        if self.is_generating {
+                                            draw_stop_icon(ui.painter(), br.center(), 10.0, Color32::WHITE);
+                                            if bresp.on_hover_text("Stop generation").clicked() {
+                                                self.gen_cancel.store(true, Ordering::Relaxed);
+                                                self.is_generating = false;
+                                                self.gen_started = None;
+                                                self.infer_rx = None;
+                                            }
+                                        } else {
+                                            draw_send_icon(ui.painter(), br.center(), 11.0, Color32::WHITE);
+                                            if (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) || bresp.on_hover_text("Send prompt").clicked() {
+                                                self.send_prompt();
+                                            }
                                         }
                                         if self.thinking_on {
                                             for e in [Effort::Low, Effort::Medium, Effort::High] {
@@ -2239,6 +3204,107 @@ impl eframe::App for ForgeApp {
                                 });
                             });
                     }
+                }
+
+                Panel::Downloads => {
+                    ScrollArea::vertical().show(ui, |ui| {
+                        section_card(ui, t, "Runtime Engines (llama.cpp & audio.cpp)", "Check status, install, or update to the latest stable release.", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("llama.cpp: {}", self.llama_ver)).size(12.5).color(t.fg));
+                                if accent_button(ui, "Install / Update llama.cpp", t.accent, Vec2::new(190.0, 28.0)).clicked() {
+                                    self.install_or_update_engine("llama.cpp");
+                                }
+                                if soft_button(ui, "Check", t, Vec2::new(68.0, 28.0)).clicked() {
+                                    self.refresh_engine_versions();
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("audio.cpp / whisper.cpp: {}", self.audio_ver)).size(12.5).color(t.fg));
+                                if accent_button(ui, "Install / Update audio.cpp", t.accent2, Vec2::new(190.0, 28.0)).clicked() {
+                                    self.install_or_update_engine("audio.cpp");
+                                }
+                                if soft_button(ui, if self.llama_running { "Stop Server" } else { "Start Server" }, t, Vec2::new(100.0, 28.0)).clicked() {
+                                    if self.llama_running { self.stop_llama_server(); } else { self.start_llama_server(false); }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(format!("Status: {}", self.engine_status)).size(12.0).color(t.muted));
+                        });
+                        ui.add_space(12.0);
+                        section_card(ui, t, "Download Models (with auto mmproj & Voice/Audio)", "Matches your local model collection. Existing files in your Models Folder show INSTALLED.", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Models Folder:");
+                                ui.add(egui::TextEdit::singleline(&mut self.models_dir).hint_text("F:\\...\\models").desired_width(280.0));
+                                if soft_button(ui, "Browse", t, Vec2::new(68.0, 26.0)).clicked() {
+                                    if let Some(p) = pick_folder_native() {
+                                        self.models_dir = p;
+                                        self.scan_models_now();
+                                    }
+                                }
+                                if accent_button(ui, "Scan Now", t.accent2, Vec2::new(90.0, 26.0)).clicked() {
+                                    self.scan_models_now();
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for (i, lbl) in ["All", "Chat / Code", "Vision + mmproj", "Voice & Audio", "Embedding"].iter().enumerate() {
+                                    if ui.selectable_label(self.download_filter == i, *lbl).clicked() {
+                                        self.download_filter = i;
+                                    }
+                                }
+                            });
+                            ui.add_space(8.0);
+                            for item in MODEL_CATALOG {
+                                let show = match self.download_filter {
+                                    1 => item.kind == ModelKind::Llm,
+                                    2 => item.kind == ModelKind::Vision,
+                                    3 => item.kind == ModelKind::VoiceAudio,
+                                    4 => item.kind == ModelKind::Embedding,
+                                    _ => true,
+                                };
+                                if !show { continue; }
+                                let installed = self.scanned_models.iter().any(|m| m.name.eq_ignore_ascii_case(item.filename));
+                                egui::Frame::none().fill(t.elevated).stroke(Stroke::new(1.0_f32, t.border)).rounding(Rounding::same(8.0)).inner_margin(Margin::same(8.0)).show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        pill_badge(ui, item.kind.badge(), item.kind.color());
+                                        ui.label(RichText::new(item.name).size(13.0).strong().color(t.fg));
+                                        ui.label(RichText::new(item.size_gb).size(11.5).color(t.muted));
+                                        if item.mmproj_filename.is_some() {
+                                            pill_badge(ui, "+mmproj", Color32::from_rgb(167, 139, 250));
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if installed {
+                                                pill_badge(ui, "INSTALLED", Color32::from_rgb(16, 185, 129));
+                                            } else if accent_button(ui, "Download", t.accent, Vec2::new(92.0, 26.0)).clicked() {
+                                                let mm = match (item.mmproj_filename, item.mmproj_url) {
+                                                    (Some(mn), Some(mu)) => Some((mn.to_string(), mu.to_string())),
+                                                    _ => None,
+                                                };
+                                                self.start_model_download(item.filename.to_string(), item.url.to_string(), mm);
+                                            }
+                                        });
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.label(RichText::new("Download Any Custom .gguf URL").size(12.5).strong().color(t.fg));
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut self.custom_dl_url).hint_text("https://huggingface.co/.../model.gguf").desired_width(300.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.custom_dl_filename).hint_text("filename.gguf").desired_width(140.0));
+                                if accent_button(ui, "Fetch", t.accent2, Vec2::new(72.0, 26.0)).clicked() && !self.custom_dl_url.trim().is_empty() {
+                                    let fname = if self.custom_dl_filename.trim().is_empty() {
+                                        self.custom_dl_url.split('/').last().unwrap_or("custom.gguf").to_string()
+                                    } else {
+                                        self.custom_dl_filename.trim().to_string()
+                                    };
+                                    self.start_model_download(fname, self.custom_dl_url.trim().to_string(), None);
+                                }
+                            });
+                        });
+                    });
                 }
 
                 Panel::Tools => {
@@ -2408,30 +3474,41 @@ impl eframe::App for ForgeApp {
 
                 Panel::History => {
                     ScrollArea::vertical().show(ui, |ui| {
-                        section_card(ui, t, "Chat History", "Search, pin, or clear local conversation entries.", |ui| {
+                        section_card(ui, t, "Chat History", "Click any chat to open it, pin favorites, or delete sessions.", |ui| {
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(&mut self.history_q).hint_text("Search history...").desired_width(ui.available_width() - 120.0));
                                 if soft_button(ui, "Delete All", t, Vec2::new(104.0, 30.0)).clicked() {
-                                    self.history.clear();
+                                    self.sessions.clear();
+                                    self.active_session_id = None;
+                                    self.messages.clear();
                                 }
                             });
                             ui.add_space(8.0);
                             let q = self.history_q.to_lowercase();
-                            if self.history.is_empty() {
+                            if self.sessions.is_empty() {
                                 ui.label(RichText::new("No conversations recorded yet.").color(t.muted));
                             } else {
-                                for (title, pinned) in &mut self.history {
-                                    if !q.is_empty() && !title.to_lowercase().contains(&q) {
-                                        continue;
-                                    }
+                                let mut open_id: Option<u64> = None;
+                                let mut del_id: Option<u64> = None;
+                                for s in &mut self.sessions {
+                                    if !q.is_empty() && !s.title.to_lowercase().contains(&q) { continue; }
                                     egui::Frame::none().fill(t.elevated).stroke(Stroke::new(1.0_f32, t.border)).rounding(Rounding::same(8.0)).inner_margin(Margin::same(8.0)).show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.checkbox(pinned, "");
-                                            ui.label(RichText::new(title.as_str()).size(13.0).color(t.fg));
+                                            ui.checkbox(&mut s.pinned, "");
+                                            if ui.selectable_label(self.active_session_id == Some(s.id), format!("{} ({} msgs)", s.title, s.messages.len())).clicked() {
+                                                open_id = Some(s.id);
+                                            }
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if soft_button(ui, "Delete", t, Vec2::new(66.0, 24.0)).clicked() {
+                                                    del_id = Some(s.id);
+                                                }
+                                            });
                                         });
                                     });
                                     ui.add_space(4.0);
                                 }
+                                if let Some(id) = open_id { self.open_session(id); }
+                                if let Some(id) = del_id { self.delete_session(id); }
                             }
                         });
                     });
@@ -2449,22 +3526,64 @@ impl eframe::App for ForgeApp {
                                             ui.selectable_value(&mut self.voice_lang_idx, i, *l);
                                         }
                                     });
-                                ui.label("Voice:");
-                                ComboBox::from_id_salt("voice_tts_panel")
-                                    .selected_text(TTS_VOICES[self.tts_idx])
+                                ui.label("Voice / Audio Model:");
+                                let voice_models: Vec<&DiscoveredModel> = self.scanned_models.iter().filter(|m| m.kind == ModelKind::VoiceAudio).collect();
+                                let sel_v = voice_models.get(self.voice_model_idx).map(|m| m.name.as_str()).unwrap_or("No voice models scanned");
+                                ComboBox::from_id_salt("voice_model_only")
+                                    .width(230.0)
+                                    .selected_text(sel_v)
                                     .show_ui(ui, |ui| {
-                                        for (i, v) in TTS_VOICES.iter().enumerate() {
-                                            ui.selectable_value(&mut self.tts_idx, i, *v);
+                                        for (i, m) in voice_models.iter().enumerate() {
+                                            ui.selectable_value(&mut self.voice_model_idx, i, format!("{} ({} MB)", m.name, m.size_mb));
                                         }
                                     });
                             });
                             ui.add_space(8.0);
                             ui.add(egui::TextEdit::multiline(&mut self.voice_lyrics).desired_rows(10).desired_width(ui.available_width()).hint_text("Type a hook, theme, or song lyrics..."));
                             ui.add_space(8.0);
-                            if accent_button(ui, "Format Song Structure", t.accent, Vec2::new(178.0, 32.0)).clicked() {
-                                let seed = if self.voice_lyrics.trim().is_empty() { "Upbeat midnight hook" } else { self.voice_lyrics.trim() };
-                                self.voice_lyrics = format!("[Intro]\n{}\n\n[Verse 1]\n...\n\n[Chorus]\n...\n\n[Bridge]\n...\n\n[Outro]\n...\n", seed);
-                            }
+                            ui.horizontal(|ui| {
+                                if accent_button(ui, "Generate Voice / Audio", Color32::from_rgb(16, 185, 129), Vec2::new(190.0, 32.0)).clicked() {
+                                    let text = self.voice_lyrics.trim().to_string();
+                                    let model_opt = self
+                                        .scanned_models
+                                        .iter()
+                                        .filter(|m| m.kind == ModelKind::VoiceAudio)
+                                        .nth(self.voice_model_idx)
+                                        .cloned();
+                                    if text.is_empty() {
+                                        self.engine_status = "Enter lyrics, prompt, or text first before generating audio.".to_string();
+                                    } else if let Some(model) = model_opt {
+                                        let lang = VOICE_LANGS[self.voice_lang_idx].to_string();
+                                        let out_dir = if !self.work_dir.trim().is_empty() {
+                                            PathBuf::from(self.work_dir.trim())
+                                        } else {
+                                            let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+                                            PathBuf::from(home).join("Music").join("SPSForge")
+                                        };
+                                        let _ = fs::create_dir_all(&out_dir);
+                                        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                                        let out_wav = out_dir.join(format!("sps_voice_{}.wav", ts));
+                                        let (tx, rx) = mpsc::channel();
+                                        self.engine_rx = Some(rx);
+                                        self.engine_status = format!("Generating audio with {}...", model.name);
+                                        thread::spawn(move || {
+                                            let msg = run_voice_generate_blocking(&model.path, &model.name, &text, &lang, &out_wav, &tx);
+                                            let _ = tx.send(EngineEvent::Done(msg));
+                                        });
+                                    } else {
+                                        self.engine_status = "No Voice / Audio model scanned. Select your Models Folder in Settings and click Scan.".to_string();
+                                    }
+                                }
+                                if accent_button(ui, "Format Song Structure", t.accent, Vec2::new(178.0, 32.0)).clicked() {
+                                    let seed = if self.voice_lyrics.trim().is_empty() { "Upbeat midnight hook" } else { self.voice_lyrics.trim() };
+                                    self.voice_lyrics = format!("[Intro]\n{}\n\n[Verse 1]\n...\n\n[Chorus]\n...\n\n[Bridge]\n...\n\n[Outro]\n...\n", seed);
+                                }
+                                if soft_button(ui, "Install audio.cpp", t, Vec2::new(132.0, 32.0)).clicked() {
+                                    self.install_or_update_engine("audio.cpp");
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(format!("Voice Status: {}", self.engine_status)).size(12.0).color(t.muted));
                         });
                     });
                 }
@@ -2605,11 +3724,41 @@ impl eframe::App for ForgeApp {
 
                                     ui.label(RichText::new("Models Folder Path").strong().color(t.fg));
                                     ui.horizontal(|ui| {
-                                        ui.add(egui::TextEdit::singleline(&mut self.models_dir).hint_text("C:\\Models or ~/models").desired_width(210.0));
+                                        ui.add(egui::TextEdit::singleline(&mut self.models_dir).hint_text("F:\\...\\models").desired_width(210.0));
                                         if soft_button(ui, "Browse", t, Vec2::new(66.0, 26.0)).clicked() {
-                                            if let Some(p) = pick_folder_native() { self.models_dir = p; }
+                                            if let Some(p) = pick_folder_native() {
+                                                self.models_dir = p;
+                                                self.scan_models_now();
+                                            }
+                                        }
+                                        if accent_button(ui, "Scan", t.accent2, Vec2::new(60.0, 26.0)).clicked() {
+                                            self.scan_models_now();
                                         }
                                     });
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("Custom .gguf File").strong().color(t.fg));
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut self.custom_gguf_path).hint_text("Run any single .gguf directly...").desired_width(210.0));
+                                        if soft_button(ui, "Pick", t, Vec2::new(66.0, 26.0)).clicked() {
+                                            if let Some(p) = pick_gguf_native() {
+                                                self.custom_gguf_path = p;
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("llama-server Control").strong().color(t.fg));
+                                    ui.horizontal(|ui| {
+                                        if accent_button(ui, if self.llama_running { "Stop Server" } else { "Start Server" }, if self.llama_running { Color32::from_rgb(244, 63, 94) } else { t.accent }, Vec2::new(112.0, 26.0)).clicked() {
+                                            if self.llama_running { self.stop_llama_server(); } else { self.start_llama_server(false); }
+                                        }
+                                        ui.label(RichText::new(&self.llama_status).size(11.5).color(t.muted));
+                                    });
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("Scan Status").strong().color(t.fg));
+                                    ui.label(RichText::new(&self.scan_status).size(11.5).color(t.accent2));
                                     ui.end_row();
 
                                     ui.label(RichText::new("Agentic Working Folder").strong().color(t.fg));
@@ -2946,9 +4095,9 @@ fn build_sps_icon() -> egui::IconData {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SPS Forge v2.4 — Pure Native GPU Studio")
+            .with_title("SPS Forge v2.5 — Pure Native GPU Studio")
             .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([720.0, 148.0])
+            .with_min_inner_size([560.0, 92.0])
             .with_icon(std::sync::Arc::new(build_sps_icon())),
         ..Default::default()
     };

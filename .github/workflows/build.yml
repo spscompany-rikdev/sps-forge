@@ -108,7 +108,26 @@ jobs:
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
       - name: Build 100% pure native GPU app (no WebView / no browser)
         run: cargo build --release --manifest-path native-gui/Cargo.toml
+      - name: Build Windows Installer with Desktop Shortcut (Inno Setup)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          mkdir -Force out | Out-Null
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+          }
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc installer\sps_forge.iss
       - uses: actions/upload-artifact@v4
+        if: matrix.os == 'windows-latest'
+        with:
+          name: SPS_Forge_Setup_windows-x64
+          path: out/SPS_Forge_Setup_windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        if: matrix.os != 'windows-latest'
         with:
           name: SPS_Forge_Native_${{ matrix.id }}
           path: ${{ matrix.bin }}
