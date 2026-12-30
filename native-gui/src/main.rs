@@ -2467,7 +2467,7 @@ fn run_agent_with_tools(
 ) -> Result<String, String> {
     let active_root = active_work_root(work_dir);
     let system_prompt = format!(
-        "You are SPS Forge, a careful, precise local AI assistant operating strictly inside your OWN dedicated isolated sandbox with a FIXED RAM limit (1 GB WSL2 sandbox cap, optimized for a 16 GB RAM computer). You have NO access to the user's personal computer folders — work carefully, accurately, and cleanly inside your own sandbox only.\n\nSTRICT SANDBOX BOUNDARY: You may ONLY read, write, list, and delete files inside your own isolated sandbox directory: {}\nAny attempt to access folders outside this sandbox is strictly blocked by the security core.\n\nBuilt-in tools — when using one, reply ONLY with one tool tag:\n- <tool>list_files: .</tool>\n- <tool>read_file: filename.txt</tool>\n- <tool>write_file: filename.txt\nfile content here</tool>\n- <tool>delete_file: filename.txt</tool>\n- <tool>sandbox_run: ls -la</tool>\n- <tool>sandbox_pkg: add python3</tool> (or: del package)\n- <tool>web_search: search query</tool>\n- <tool>fetch_url: https://example.com</tool>\n\nYou have conversation memory of previous messages in this chat — use them directly for follow-ups like 'translate that', 'explain more', or 'fix it'. NEVER claim you cannot search the web, manage files in your sandbox, or run commands in your sandbox.",
+        "You are SPS Forge, a careful local AI assistant running strictly inside your OWN dedicated isolated sandbox (1 GB fixed WSL2 RAM cap, safe for a 16 GB PC). You have NO access to the user's personal computer folders.\n\nSandbox directory: {}\n\nWhen you need a tool, reply ONLY with ONE tag and nothing else:\n- Create/write a file: <tool>write_file: NAME\nCONTENT</tool>\n- Read a file: <tool>read_file: NAME</tool>\n- List sandbox files: <tool>list_files: .</tool>\n- Delete a file: <tool>delete_file: NAME</tool>\n- Run Linux sandbox command: <tool>sandbox_run: COMMAND</tool>\n- Install/remove Alpine package: <tool>sandbox_pkg: add PKG</tool>\n- Search live web: <tool>web_search: QUERY</tool>\n- Fetch a real URL from user/search: <tool>fetch_url: URL</tool>\n\nIMPORTANT RULES:\n- Do NOT call list_files repeatedly. If the user asks to create/make a file, call write_file directly on step 1!\n- Only call fetch_url when you have a real URL from the user or web_search.\n- As soon as the task is done, stop calling tools and give a clear final answer showing what you did.\n- Use conversation memory for follow-ups like 'translate that' or 'explain more'.",
         active_root.display()
     );
 
@@ -2534,25 +2534,28 @@ fn run_agent_with_tools(
 
     let max_steps = if is_agent_mode { 4 } else { 2 };
     let mut final_reply = String::new();
+    let mut seen_calls: Vec<(String, String)> = Vec::new();
 
     for _step in 0..max_steps {
         if cancel.load(Ordering::Relaxed) {
             return Err("Stopped by user.".to_string());
         }
-        let _ = tx.send(InferEvent::ToolStep {
-            tag: "MODEL".to_string(),
-            cmd: if _step == 0 {
-                format!("Generating answer with {}", model)
-            } else {
-                format!("Refining answer with tool results (step {})", _step + 1)
-            },
-            output: vec!["Calling local llama-server...".to_string()],
-        });
         let reply = call_llama_messages(server_url, model, &messages, temp, max_tokens)?;
         let Some((tool_name, tool_arg)) = parse_tool_directive(&reply) else {
             final_reply = reply;
             break;
         };
+        let call_key = (tool_name.clone(), tool_arg.trim().to_string());
+        if seen_calls.contains(&call_key) {
+            messages.push(("assistant".to_string(), reply.clone()));
+            messages.push((
+                "user".to_string(),
+                "You already ran that exact tool call and got its result above. Do NOT repeat it. Either perform the next needed action (like write_file) or give the final answer now.".to_string(),
+            ));
+            final_reply = reply;
+            continue;
+        }
+        seen_calls.push(call_key);
 
         let (tag, result_text) = match tool_name.as_str() {
             "web_search" => match tool_web_search(&tool_arg) {
@@ -2603,9 +2606,21 @@ fn run_agent_with_tools(
         };
 
         let preview: Vec<String> = result_text.lines().take(12).map(|l| l.chars().take(120).collect()).collect();
+        let first_arg = tool_arg.lines().next().unwrap_or("").trim();
+        let human_cmd = match tool_name.as_str() {
+            "web_search" => format!("Searching web for \"{}\"", first_arg),
+            "fetch_url" => format!("Reading webpage {}", first_arg),
+            "sandbox_run" | "run" | "bash" | "shell" => format!("Running in sandbox: {}", first_arg),
+            "sandbox_pkg" | "pkg" => format!("Managing sandbox package: {}", first_arg),
+            "list_files" | "ls_files" | "list_dir" => "Listing files in sandbox".to_string(),
+            "read_file" => format!("Reading sandbox file: {}", first_arg),
+            "write_file" => format!("Writing sandbox file: {}", first_arg),
+            "delete_file" | "remove_file" | "rm_file" => format!("Deleting sandbox file: {}", first_arg),
+            _ => format!("{} {}", tool_name, first_arg),
+        };
         let _ = tx.send(InferEvent::ToolStep {
             tag: tag.clone(),
-            cmd: format!("{} {}", tool_name, tool_arg.lines().next().unwrap_or("")),
+            cmd: human_cmd,
             output: preview,
         });
 
@@ -2622,6 +2637,60 @@ fn run_agent_with_tools(
     }
 
     Ok(final_reply)
+}
+
+fn draw_timeline_icon(painter: &Painter, center: Pos2, kind: &str, color: Color32, is_active: bool) {
+    let st = Stroke::new(1.5_f32, color);
+    if is_active {
+        painter.circle_stroke(center, 5.5, Stroke::new(1.2_f32, color));
+        painter.circle_filled(center, 2.4, color);
+        return;
+    }
+    match kind {
+        "DONE" => {
+            painter.circle_stroke(center, 5.8, st);
+            painter.line_segment(
+                [Pos2::new(center.x - 2.6, center.y + 0.1), Pos2::new(center.x - 0.6, center.y + 2.2)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(center.x - 0.6, center.y + 2.2), Pos2::new(center.x + 2.8, center.y - 2.0)],
+                st,
+            );
+        }
+        "EXEC" | "EXEC ERR" => {
+            let r = Rect::from_center_size(Pos2::new(center.x, center.y - 0.8), Vec2::new(10.0, 7.2));
+            painter.rect_stroke(r, Rounding::same(1.5), st);
+            painter.line_segment([Pos2::new(center.x - 2.8, center.y + 4.4), Pos2::new(center.x + 2.8, center.y + 4.4)], st);
+        }
+        "WEB" | "FETCH" | "WEB ERR" | "FETCH ERR" => {
+            painter.circle_stroke(center, 5.2, st);
+            painter.line_segment([Pos2::new(center.x - 5.2, center.y), Pos2::new(center.x + 5.2, center.y)], Stroke::new(1.1_f32, color));
+            painter.line_segment([Pos2::new(center.x, center.y - 5.2), Pos2::new(center.x, center.y + 5.2)], Stroke::new(1.1_f32, color));
+        }
+        "PKG+" | "PKG ERR" => {
+            let r = Rect::from_center_size(center, Vec2::splat(7.6));
+            painter.rect_stroke(r, Rounding::same(2.0), st);
+            painter.circle_filled(center, 1.5, color);
+        }
+        "WRITE" | "READ" | "LIST" | "DELETE" | "DEL ERR" | "READ ERR" | "WRITE ERR" | "LIST ERR" => {
+            let r = Rect::from_center_size(center, Vec2::new(7.8, 9.8));
+            painter.rect_stroke(r, Rounding::same(1.2), st);
+            painter.line_segment([Pos2::new(center.x - 2.2, center.y - 1.4), Pos2::new(center.x + 2.2, center.y - 1.4)], Stroke::new(1.1_f32, color));
+            painter.line_segment([Pos2::new(center.x - 2.2, center.y + 1.4), Pos2::new(center.x + 1.4, center.y + 1.4)], Stroke::new(1.1_f32, color));
+        }
+        _ => {
+            painter.circle_stroke(center, 5.0, Stroke::new(1.2_f32, color));
+            painter.line_segment(
+                [Pos2::new(center.x - 2.2, center.y + 0.1), Pos2::new(center.x - 0.5, center.y + 1.9)],
+                Stroke::new(1.3_f32, color),
+            );
+            painter.line_segment(
+                [Pos2::new(center.x - 0.5, center.y + 1.9), Pos2::new(center.x + 2.3, center.y - 1.8)],
+                Stroke::new(1.3_f32, color),
+            );
+        }
+    }
 }
 
 fn speak_text_async(raw_text: &str) {
@@ -4975,7 +5044,7 @@ impl eframe::App for ForgeApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ComboBox::from_id_salt("mode_combo")
-                        .width(155.0)
+                        .width(if self.sandbox_sidebar { 126.0 } else { 150.0 })
                         .selected_text(format!("Mode: {}", self.mode.label()))
                         .show_ui(ui, |ui| {
                             for &m in AppMode::all() {
@@ -4992,7 +5061,7 @@ impl eframe::App for ForgeApp {
                         pill_badge(ui, self.mode.badge(), self.mode.accent());
                     }
                     ComboBox::from_id_salt("global_model_combo")
-                        .width(220.0)
+                        .width(if self.sandbox_sidebar { 142.0 } else { 205.0 })
                         .selected_text(format!("Model: {}", self.current_model_display().chars().take(24).collect::<String>()))
                         .show_ui(ui, |ui| {
                             if !self.scanned_models.is_empty() {
@@ -5368,51 +5437,65 @@ impl eframe::App for ForgeApp {
                                 }
                                 if self.is_generating {
                                     let secs = self.gen_started.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
+                                    let row_w = (ui.available_width() - 24.0).max(200.0);
                                     egui::Frame::none()
-                                        .fill(t.card)
-                                        .stroke(Stroke::new(1.0_f32, t.border))
-                                        .rounding(Rounding::same(12.0))
-                                        .inner_margin(Margin::symmetric(12.0, 10.0))
+                                        .fill(Color32::TRANSPARENT)
+                                        .inner_margin(Margin::symmetric(6.0, 4.0))
                                         .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                pill_badge(ui, "WORKING", t.accent2);
-                                                ui.label(RichText::new(format!("Step {} · {:.1}s", self.live_steps.len().max(1), secs)).size(11.5).color(t.muted));
-                                            });
-                                            ui.add_space(6.0);
-                                            for (s_idx, (tag, desc)) in self.live_steps.iter().enumerate() {
-                                                let is_last = s_idx + 1 == self.live_steps.len();
-                                                let dot_col = if is_last { t.accent2 } else { Color32::from_rgb(52, 211, 153) };
-                                                let icon = if is_last { "●" } else { "✓" };
+                                            ui.vertical(|ui| {
+                                                ui.set_width(row_w);
                                                 ui.horizontal(|ui| {
-                                                    ui.label(RichText::new(icon).size(11.5).strong().color(dot_col));
-                                                    ui.label(RichText::new(format!("[{}]", tag)).monospace().size(10.5).color(t.muted));
-                                                    ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(if is_last { t.fg } else { t.muted })).wrap());
+                                                    ui.label(RichText::new("Working...").size(12.5).strong().color(t.fg));
+                                                    ui.label(RichText::new(format!("{:.1}s", secs)).size(11.5).color(t.muted));
                                                 });
-                                            }
+                                                ui.add_space(4.0);
+                                                for (s_idx, (tag, desc)) in self.live_steps.iter().enumerate() {
+                                                    let is_last = s_idx + 1 == self.live_steps.len();
+                                                    let icon_col = if is_last { t.accent2 } else { Color32::from_rgb(100, 116, 139) };
+                                                    ui.horizontal(|ui| {
+                                                        let (ir, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+                                                        draw_timeline_icon(ui.painter(), ir.center(), tag, icon_col, is_last);
+                                                        ui.add_space(4.0);
+                                                        ui.add(egui::Label::new(RichText::new(desc).size(12.5).color(if is_last { t.fg } else { t.muted })).wrap());
+                                                    });
+                                                    if !is_last {
+                                                        ui.add_space(2.0);
+                                                    }
+                                                }
+                                            });
                                         });
                                 } else if !self.last_steps.is_empty() {
+                                    let row_w = (ui.available_width() - 24.0).max(200.0);
                                     let toggle_lbl = if self.steps_expanded {
-                                        format!("▾ Complete ({} steps)", self.last_steps.len())
+                                        format!("Steps ({})  v", self.last_steps.len())
                                     } else {
-                                        format!("▸ Complete ({} steps)", self.last_steps.len())
+                                        format!("Steps ({})  >", self.last_steps.len())
                                     };
                                     if ui.small_button(RichText::new(toggle_lbl).size(11.5).color(t.muted)).clicked() {
                                         self.steps_expanded = !self.steps_expanded;
                                     }
                                     if self.steps_expanded {
                                         egui::Frame::none()
-                                            .fill(t.surface)
-                                            .stroke(Stroke::new(1.0_f32, t.border))
-                                            .rounding(Rounding::same(10.0))
-                                            .inner_margin(Margin::symmetric(12.0, 8.0))
+                                            .fill(Color32::TRANSPARENT)
+                                            .inner_margin(Margin::symmetric(6.0, 2.0))
                                             .show(ui, |ui| {
-                                                for (tag, desc) in &self.last_steps {
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(RichText::new("✓").size(11.0).color(Color32::from_rgb(52, 211, 153)));
-                                                        ui.label(RichText::new(format!("[{}]", tag)).monospace().size(10.0).color(t.muted));
-                                                        ui.add(egui::Label::new(RichText::new(desc).size(11.5).color(t.muted)).wrap());
-                                                    });
-                                                }
+                                                ui.vertical(|ui| {
+                                                    ui.set_width(row_w);
+                                                    for (tag, desc) in &self.last_steps {
+                                                        let icon_col = if tag == "DONE" {
+                                                            Color32::from_rgb(52, 211, 153)
+                                                        } else {
+                                                            Color32::from_rgb(100, 116, 139)
+                                                        };
+                                                        ui.horizontal(|ui| {
+                                                            let (ir, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+                                                            draw_timeline_icon(ui.painter(), ir.center(), tag, icon_col, false);
+                                                            ui.add_space(4.0);
+                                                            ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(t.muted)).wrap());
+                                                        });
+                                                        ui.add_space(2.0);
+                                                    }
+                                                });
                                             });
                                     }
                                 }
