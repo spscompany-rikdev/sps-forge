@@ -1,0 +1,10 @@
+[package]
+name = "sps_forge_native"
+version = "1.5.0"
+edition = "2021"
+description = "SPS Forge 100% pure native GPU desktop software (zero WebView, zero browser)"
+
+[dependencies]
+eframe = "0.29"
+egui = "0.29"
+sps_forge_core = { path = "../rust/sps_forge_core" }

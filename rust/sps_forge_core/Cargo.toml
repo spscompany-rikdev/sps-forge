@@ -1,0 +1,13 @@
+[package]
+name = "sps_forge_core"
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Security-hardened core engine for SPS Forge (permissions, sandbox policy, OOM watchdog, update verification)."
+
+[lib]
+name = "sps_forge_core"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+# Zero mandatory external crates so offline & cross-OS builds stay tiny and fast.

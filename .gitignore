@@ -1,0 +1,16 @@
+# Secrets & keys (NEVER commit)
+sps_forge_keys/
+*.pem
+*.jks
+*.key
+
+# Build artifacts
+build/
+dist/
+out/
+target/
+zig-out/
+.zig-cache/
+node_modules/
+__pycache__/
+*.pyc

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="fgBg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171923"/>
+      <stop offset="55%" stop-color="#23293a"/>
+      <stop offset="100%" stop-color="#0f1117"/>
+    </linearGradient>
+    <linearGradient id="fgBlade" x1="28" y1="24" x2="100" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffb86c"/>
+      <stop offset="48%" stop-color="#ff6b35"/>
+      <stop offset="100%" stop-color="#c93b2b"/>
+    </linearGradient>
+    <linearGradient id="fgRim" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffd9a0" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#ff6b35" stop-opacity="0.15"/>
+    </linearGradient>
+    <filter id="fgGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="4.5" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#fgBg)" stroke="url(#fgRim)" stroke-width="2.5"/>
+  <!-- Anvil base bar -->
+  <path d="M30 94h68l-8 10H38l-8-10z" fill="#ff8f52" fill-opacity="0.22" stroke="#ffb86c" stroke-opacity="0.45" stroke-width="1.5"/>
+  <!-- Forged geometric S emblem -->
+  <path filter="url(#fgGlow)" d="M88 30H50c-11 0-18 6-18 15 0 9 7 14 18 16l24 4c9 2 14 6 14 13 0 9-8 14-19 14H36" stroke="url(#fgBlade)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Precision forge spark -->
+  <path d="M98 24l2.8 7.2L108 34l-7.2 2.8L98 44l-2.8-7.2L88 34l7.2-2.8L98 24z" fill="#ffe1a8"/>
+</svg>
