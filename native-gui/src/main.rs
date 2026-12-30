@@ -105,6 +105,7 @@ enum ToolTab {
     Hash,
     Calc,
     RamTable,
+    AgentTools,
 }
 
 const WELCOME_DIRS: &[&str] = &["Sweep Left", "Sweep Right", "Dissolve Up"];
@@ -573,6 +574,11 @@ struct ChatSession {
 }
 
 enum InferEvent {
+    ToolStep {
+        tag: String,
+        cmd: String,
+        output: Vec<String>,
+    },
     Done(String),
     Error(String),
 }
@@ -642,6 +648,9 @@ struct ForgeApp {
     // Live inference & local llama-server process
     is_generating: bool,
     gen_started: Option<Instant>,
+    live_steps: Vec<(String, String)>,
+    last_steps: Vec<(String, String)>,
+    steps_expanded: bool,
     gen_cancel: Arc<AtomicBool>,
     infer_rx: Option<mpsc::Receiver<InferEvent>>,
     llama_proc: Option<Child>,
@@ -829,6 +838,9 @@ impl Default for ForgeApp {
             history_q: String::new(),
             is_generating: false,
             gen_started: None,
+            live_steps: Vec::new(),
+            last_steps: Vec::new(),
+            steps_expanded: false,
             gen_cancel: Arc::new(AtomicBool::new(false)),
             infer_rx: None,
             llama_proc: None,
@@ -1278,37 +1290,62 @@ impl ForgeApp {
             }
         }
         if let Some(rx) = &self.infer_rx {
-            match rx.try_recv() {
-                Ok(InferEvent::Done(reply)) => {
-                    self.is_generating = false;
-                    self.gen_started = None;
-                    self.infer_rx = None;
-                    self.messages.push(ChatMessage {
-                        is_user: false,
-                        text: reply,
-                        meta: format!("{} · {}", self.current_model_display(), self.mode.label().to_uppercase()),
-                    });
-                    self.sync_active_session();
+            let mut clear_rx = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(InferEvent::ToolStep { tag, cmd, output }) => {
+                        self.live_steps.push((tag.clone(), cmd.clone()));
+                        self.sandbox_logs.insert(0, format!("[{}] {}", tag, cmd));
+                        self.sandbox_steps.push(SandboxStep {
+                            cmd,
+                            output,
+                            tag,
+                            timestamp: "live".to_string(),
+                        });
+                        self.sandbox_step_idx = self.sandbox_steps.len().saturating_sub(1);
+                        ctx.request_repaint_after(Duration::from_millis(40));
+                    }
+                    Ok(InferEvent::Done(reply)) => {
+                        let secs = self.gen_started.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
+                        self.live_steps.push(("DONE".to_string(), format!("Complete ({:.1}s)", secs)));
+                        self.last_steps = self.live_steps.clone();
+                        self.is_generating = false;
+                        self.gen_started = None;
+                        clear_rx = true;
+                        self.messages.push(ChatMessage {
+                            is_user: false,
+                            text: reply,
+                            meta: format!("{} · {}", self.current_model_display(), self.mode.label().to_uppercase()),
+                        });
+                        self.sync_active_session();
+                        break;
+                    }
+                    Ok(InferEvent::Error(err)) => {
+                        self.is_generating = false;
+                        self.gen_started = None;
+                        clear_rx = true;
+                        self.messages.push(ChatMessage {
+                            is_user: false,
+                            text: err,
+                            meta: "ENGINE STATUS".to_string(),
+                        });
+                        self.sync_active_session();
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(60));
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.is_generating = false;
+                        self.gen_started = None;
+                        clear_rx = true;
+                        break;
+                    }
                 }
-                Ok(InferEvent::Error(err)) => {
-                    self.is_generating = false;
-                    self.gen_started = None;
-                    self.infer_rx = None;
-                    self.messages.push(ChatMessage {
-                        is_user: false,
-                        text: err,
-                        meta: "ENGINE STATUS".to_string(),
-                    });
-                    self.sync_active_session();
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(60));
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.is_generating = false;
-                    self.gen_started = None;
-                    self.infer_rx = None;
-                }
+            }
+            if clear_rx {
+                self.infer_rx = None;
             }
         }
         if let Some(rx) = &self.engine_rx {
@@ -1465,11 +1502,56 @@ impl ForgeApp {
         self.infer_rx = Some(rx);
         self.is_generating = true;
         self.gen_started = Some(Instant::now());
+        self.live_steps.clear();
+        self.steps_expanded = true;
 
         let prompt_for_api = text.clone();
         let api_model = model_name.clone();
+        let work_dir = self.work_dir.clone();
+        let allow_net = self.sandbox_net_on;
+        let is_agent_mode = matches!(self.mode, AppMode::Agent | AppMode::DoLive);
+        let auto_clean = self.sandbox_auto_clean;
+        // Build compact multi-turn chat memory (last 10 turns, max ~6,000 chars for 16 GB RAM safety)
+        let mut chat_history: Vec<(String, String)> = Vec::new();
+        let mut used_chars = 0usize;
+        let prev_len = self.messages.len().saturating_sub(1);
+        for m in self.messages[..prev_len].iter().rev() {
+            if m.meta == "OOM GUARD" || m.meta == "ENGINE STATUS" || m.meta == "SECURITY" {
+                continue;
+            }
+            let role = if m.is_user { "user" } else { "assistant" };
+            let snippet: String = m.text.chars().take(1800).collect();
+            if used_chars + snippet.len() > 6000 || chat_history.len() >= 10 {
+                break;
+            }
+            used_chars += snippet.len();
+            chat_history.push((role.to_string(), snippet));
+        }
+        chat_history.reverse();
+        self.live_steps.push((
+            "THINK".to_string(),
+            if chat_history.is_empty() {
+                "Analyzing prompt...".to_string()
+            } else {
+                format!("Analyzing prompt with {} messages in memory", chat_history.len())
+            },
+        ));
+
         thread::spawn(move || {
-            match call_llama_chat(&url, &api_model, &prompt_for_api, temp, max_tok) {
+            match run_agent_with_tools(
+                &url,
+                &api_model,
+                &chat_history,
+                &prompt_for_api,
+                temp,
+                max_tok,
+                &work_dir,
+                allow_net,
+                is_agent_mode,
+                auto_clean,
+                &cancel,
+                &tx,
+            ) {
                 Ok(ans) => {
                     if !cancel.load(Ordering::Relaxed) {
                         let _ = tx.send(InferEvent::Done(ans));
@@ -1834,6 +1916,655 @@ fn call_llama_chat(server_url: &str, model: &str, prompt: &str, temp: f32, max_t
     } else {
         Err(format!("Server responded, but no message content was found:\n{}", json_body.chars().take(300).collect::<String>()))
     }
+}
+
+
+fn call_llama_messages(
+    server_url: &str,
+    model: &str,
+    messages: &[(String, String)],
+    temp: f32,
+    max_tokens: u32,
+) -> Result<String, String> {
+    let port = parse_server_port(server_url);
+    let addr = format!("127.0.0.1:{}", port);
+    let mut stream = TcpStream::connect(&addr).map_err(|_| {
+        format!(
+            "Could not connect to llama-server at http://{}.\n\nClick 'Start Server' in Settings → Engine after selecting your .gguf model. If llama.cpp is not installed yet, open Downloads & Engines to install it.",
+            addr
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let mut msgs_json = String::from("[");
+    for (idx, (role, content)) in messages.iter().enumerate() {
+        if idx > 0 {
+            msgs_json.push(',');
+        }
+        msgs_json.push_str(&format!(
+            "{{\"role\":\"{}\",\"content\":\"{}\"}}",
+            json_escape(role),
+            json_escape(content)
+        ));
+    }
+    msgs_json.push(']');
+
+    let body = format!(
+        "{{\"model\":\"{}\",\"messages\":{},\"temperature\":{:.2},\"max_tokens\":{},\"stream\":false}}",
+        json_escape(model),
+        msgs_json,
+        temp,
+        max_tokens
+    );
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        addr,
+        body.len(),
+        body
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| format!("Failed sending prompt: {}", e))?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).map_err(|e| format!("Failed reading response: {}", e))?;
+    let json_body = resp.split("\r\n\r\n").nth(1).unwrap_or(&resp);
+    if let Some(content) = extract_json_content(json_body) {
+        Ok(content)
+    } else {
+        Err(format!("Server responded, but no message content was found:\n{}", json_body.chars().take(300).collect::<String>()))
+    }
+}
+
+fn url_encode_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&#8217;", "'")
+        .replace("&#8220;", "\"")
+        .replace("&#8221;", "\"")
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let lower = input.to_lowercase();
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len().min(8000));
+    let mut i = 0;
+    let mut in_tag = false;
+    while i < bytes.len() {
+        if !in_tag && lower[i..].starts_with("<script") {
+            if let Some(end) = lower[i..].find("</script>") {
+                i += end + 9;
+                continue;
+            }
+        }
+        if !in_tag && lower[i..].starts_with("<style") {
+            if let Some(end) = lower[i..].find("</style>") {
+                i += end + 8;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        if ch == '<' {
+            in_tag = true;
+            out.push(' ');
+        } else if ch == '>' {
+            in_tag = false;
+        } else if !in_tag {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    let decoded = decode_html_entities(&out);
+    let mut clean = String::new();
+    let mut prev_ws = false;
+    for ch in decoded.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                clean.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            clean.push(ch);
+            prev_ws = false;
+        }
+        if clean.len() >= 3500 {
+            break;
+        }
+    }
+    clean.trim().to_string()
+}
+
+fn extract_tag_content(text: &str, open_tag: &str, close_tag: &str) -> Option<String> {
+    let start = text.find(open_tag)? + open_tag.len();
+    let end = text[start..].find(close_tag)?;
+    Some(text[start..start + end].trim().to_string())
+}
+
+fn tool_web_search(query: &str) -> Result<String, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("Empty search query".to_string());
+    }
+    let enc = url_encode_simple(q);
+    let mut results: Vec<String> = Vec::new();
+
+    // 1. Primary: Google News RSS for news/today queries (super clean XML, zero bot-blocks)
+    let ql = q.to_lowercase();
+    let is_news = ql.contains("news") || ql.contains("today") || ql.contains("latest") || ql.contains("headline") || ql.contains("toay") || ql.contains("letest");
+    let rss_url = format!("https://news.google.com/rss/search?q={}&hl=en-IN&gl=IN&ceid=IN:en", enc);
+    let ddg_url = format!("https://html.duckduckgo.com/html/?q={}", enc);
+
+    let sources = if is_news { [rss_url.as_str(), ddg_url.as_str()] } else { [ddg_url.as_str(), rss_url.as_str()] };
+
+    for url in sources {
+        let Ok(body) = fetch_text_url(url) else { continue; };
+        if url.contains("news.google.com/rss") {
+            let mut rest = body.as_str();
+            while let Some(pos) = rest.find("<item>") {
+                let after = &rest[pos + 6..];
+                let Some(end) = after.find("</item>") else { break; };
+                let item = &after[..end];
+                let title = extract_tag_content(item, "<title>", "</title>")
+                    .map(|s| decode_html_entities(&s))
+                    .unwrap_or_default();
+                let link = extract_tag_content(item, "<link>", "</link>").unwrap_or_default();
+                let pub_date = extract_tag_content(item, "<pubDate>", "</pubDate>").unwrap_or_default();
+                if !title.is_empty() {
+                    results.push(format!("{}. {} ({})\n   {}", results.len() + 1, title, pub_date, link));
+                }
+                if results.len() >= 6 {
+                    break;
+                }
+                rest = &after[end + 7..];
+            }
+        } else {
+            // Parse DuckDuckGo HTML result links
+            let mut rest = body.as_str();
+            let marker = "class=\"result__a\"";
+            while let Some(pos) = rest.find(marker) {
+                let after = &rest[pos + marker.len()..];
+                let href = after.find("href=\"").and_then(|h| {
+                    let s = &after[h + 6..];
+                    s.find('"').map(|e| decode_html_entities(&s[..e]))
+                }).unwrap_or_default();
+                let title = after.find('>').and_then(|gt| {
+                    let s = &after[gt + 1..];
+                    s.find("</a>").map(|e| strip_html_tags(&s[..e]))
+                }).unwrap_or_default();
+                if !title.is_empty() {
+                    let snippet = after.find("class=\"result__snippet\"").and_then(|sp| {
+                        let s = &after[sp..];
+                        let gt = s.find('>')?;
+                        let inner = &s[gt + 1..];
+                        let end = inner.find("</a>").or_else(|| inner.find("</div>"))?;
+                        Some(strip_html_tags(&inner[..end]))
+                    }).unwrap_or_default();
+                    if snippet.is_empty() {
+                        results.push(format!("{}. {}\n   {}", results.len() + 1, title, href));
+                    } else {
+                        results.push(format!("{}. {}\n   {}\n   {}", results.len() + 1, title, snippet, href));
+                    }
+                }
+                if results.len() >= 6 {
+                    break;
+                }
+                rest = after;
+            }
+        }
+        if !results.is_empty() {
+            break;
+        }
+    }
+
+    if results.is_empty() {
+        Err(format!("No web search results returned for '{}'. Check internet connection.", q))
+    } else {
+        Ok(format!("Web search results for '{}':\n{}", q, results.join("\n\n")))
+    }
+}
+
+fn tool_fetch_url(url: &str) -> Result<String, String> {
+    let u = url.trim();
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return Err("URL must start with http:// or https://".to_string());
+    }
+    let body = fetch_text_url(u)?;
+    let text = strip_html_tags(&body);
+    if text.is_empty() {
+        Err("Fetched page was empty.".to_string())
+    } else {
+        Ok(format!("Content from {} (trimmed for 16GB RAM safety):\n{}", u, text))
+    }
+}
+
+fn is_dangerous_sandbox_cmd(cmd: &str) -> bool {
+    let lc = cmd.to_lowercase();
+    for bad in [
+        "rm -rf /",
+        "rm -rf /*",
+        "mkfs",
+        "dd if=",
+        ":(){",
+        "shutdown",
+        "reboot",
+        "format c:",
+        "del /f /s /q c:\\",
+    ] {
+        if lc.contains(bad) {
+            return true;
+        }
+    }
+    false
+}
+
+fn tool_sandbox_run_sync(cmd_str: &str, work_dir: &str, allow_net: bool) -> (bool, String) {
+    let trimmed = cmd_str.trim();
+    if trimmed.is_empty() {
+        return (false, "Empty command".to_string());
+    }
+    if is_dangerous_sandbox_cmd(trimmed) {
+        return (false, "Blocked by SPS Forge safety guard: destructive command refused.".to_string());
+    }
+    let (tx, rx) = mpsc::channel();
+    let c = trimmed.to_string();
+    let w = work_dir.to_string();
+    let handle = thread::spawn(move || {
+        sandbox_exec_blocking(&c, &w, allow_net, &tx);
+    });
+    let mut lines: Vec<String> = Vec::new();
+    let mut ok = false;
+    let mut summary = String::new();
+    let start = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(SandboxEvent::Line(l)) => {
+                if lines.len() < 100 {
+                    lines.push(l);
+                }
+            }
+            Ok(SandboxEvent::Done { ok: d_ok, summary: d_sum }) => {
+                ok = d_ok;
+                summary = d_sum;
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if start.elapsed() > Duration::from_secs(45) {
+                    summary = "Command timed out after 45s (RAM/CPU guard)".to_string();
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = handle.join();
+    if !summary.is_empty() {
+        lines.push(summary);
+    }
+    let joined: String = lines.join("\n").chars().take(3000).collect();
+    (ok, if joined.is_empty() { "(no output)".to_string() } else { joined })
+}
+
+fn is_safe_pkg_name(pkg: &str) -> bool {
+    !pkg.is_empty()
+        && pkg.len() <= 64
+        && pkg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '+')
+}
+
+fn resolve_safe_tool_path(raw: &str, work_dir: &str) -> Result<PathBuf, String> {
+    let cleaned = raw.trim().trim_matches('"').trim_matches('\'');
+    if cleaned.is_empty() || cleaned.contains("..") {
+        return Err("Invalid path (parent directory traversal '..' is blocked).".to_string());
+    }
+    let base = if !work_dir.trim().is_empty() && Path::new(work_dir.trim()).exists() {
+        PathBuf::from(work_dir.trim())
+    } else {
+        sandbox_scratch_dir()
+    };
+    let p = Path::new(cleaned);
+    if p.is_absolute() {
+        if p.starts_with(&base) || p.starts_with(sandbox_scratch_dir()) {
+            Ok(p.to_path_buf())
+        } else {
+            Err("Absolute paths outside the working folder or sandbox are blocked.".to_string())
+        }
+    } else {
+        Ok(base.join(p))
+    }
+}
+
+fn tool_read_file_safe(raw_path: &str, work_dir: &str) -> Result<String, String> {
+    let p = resolve_safe_tool_path(raw_path, work_dir)?;
+    let content = fs::read_to_string(&p).map_err(|e| format!("Failed reading {}: {}", p.display(), e))?;
+    let trimmed: String = content.chars().take(3500).collect();
+    Ok(format!("File {}:\n{}", p.display(), trimmed))
+}
+
+fn tool_write_file_safe(arg: &str, work_dir: &str) -> Result<String, String> {
+    let (raw_path, content) = arg
+        .split_once('\n')
+        .ok_or_else(|| "write_file requires: path on first line, then file content on following lines.".to_string())?;
+    let p = resolve_safe_tool_path(raw_path, work_dir)?;
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&p, content).map_err(|e| format!("Failed writing {}: {}", p.display(), e))?;
+    Ok(format!("Wrote {} bytes to {}", content.len(), p.display()))
+}
+
+fn parse_tool_directive(reply: &str) -> Option<(String, String)> {
+    // Format 1: <tool>name: argument</tool>
+    if let Some(inner) = extract_tag_content(reply, "<tool>", "</tool>") {
+        let (name, arg) = inner.split_once(':')?;
+        return Some((name.trim().to_lowercase(), arg.trim().to_string()));
+    }
+    // Format 2: <tool_call>{"name":"web_search","query":"..."}</tool_call>
+    if let Some(inner) = extract_tag_content(reply, "<tool_call>", "</tool_call>") {
+        let name = extract_json_str_field(&inner, "name")?.to_lowercase();
+        let arg = extract_json_str_field(&inner, "query")
+            .or_else(|| extract_json_str_field(&inner, "url"))
+            .or_else(|| extract_json_str_field(&inner, "command"))
+            .or_else(|| extract_json_str_field(&inner, "cmd"))
+            .or_else(|| extract_json_str_field(&inner, "package"))
+            .or_else(|| extract_json_str_field(&inner, "path"))
+            .unwrap_or_default();
+        return Some((name, arg));
+    }
+    None
+}
+
+fn extract_json_str_field(json: &str, field: &str) -> Option<String> {
+    let key = format!("\"{}\"", field);
+    let pos = json.find(&key)?;
+    let after = &json[pos + key.len()..];
+    let colon = after.find(':')?;
+    let val = after[colon + 1..].trim_start();
+    if !val.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = val[1..].chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(o) => out.push(o),
+                None => break,
+            }
+        } else if c == '"' {
+            break;
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+fn should_presearch_web(prompt: &str) -> Option<String> {
+    let lc = prompt.to_lowercase();
+    let triggers = [
+        "search web",
+        "search the web",
+        "web search",
+        "latest news",
+        "letest news",
+        "today's news",
+        "todays news",
+        "news today",
+        "news of today",
+        "news of toay",
+        "current news",
+        "breaking news",
+        "look up",
+        "search online",
+        "google ",
+        "weather in ",
+        "price of ",
+        "live score",
+    ];
+    if triggers.iter().any(|t| lc.contains(t)) {
+        // Strip leading filler words for a cleaner search query
+        let cleaned = prompt
+            .replace("search web for", "")
+            .replace("search the web for", "")
+            .replace("and then give me the summary", "")
+            .replace("and summarize", "")
+            .replace("give me the summary", "")
+            .trim()
+            .to_string();
+        return Some(if cleaned.len() >= 3 { cleaned } else { prompt.trim().to_string() });
+    }
+    None
+}
+
+fn extract_first_url(prompt: &str) -> Option<String> {
+    prompt
+        .split_whitespace()
+        .find(|w| w.starts_with("http://") || w.starts_with("https://"))
+        .map(|w| w.trim_end_matches(|c: char| matches!(c, '.' | ',' | ')' | ']')).to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_agent_with_tools(
+    server_url: &str,
+    model: &str,
+    chat_history: &[(String, String)],
+    user_prompt: &str,
+    temp: f32,
+    max_tokens: u32,
+    work_dir: &str,
+    allow_net: bool,
+    is_agent_mode: bool,
+    auto_clean: bool,
+    cancel: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<InferEvent>,
+) -> Result<String, String> {
+    let system_prompt = "You are SPS Forge, a capable local AI assistant running with REAL built-in tools on the user's computer (safe for 16 GB RAM). You CAN search the live web, fetch webpages, run commands inside the isolated Linux sandbox, install/remove Alpine packages in the sandbox, and read/write files in the working folder.\n\nWhen you need to use a tool, reply ONLY with one tool tag:\n- <tool>web_search: search query</tool>\n- <tool>fetch_url: https://example.com</tool>\n- <tool>sandbox_run: ls -la</tool>\n- <tool>sandbox_pkg: add python3</tool> (or: del package)\n- <tool>read_file: filename.txt</tool>\n- <tool>write_file: filename.txt\nfile content here</tool>\n\nYou have conversation memory of previous messages in this chat — use them directly for follow-ups like 'translate that', 'explain more', or 'fix it'. NEVER say you cannot search the web or run commands.";
+
+    let mut messages: Vec<(String, String)> = vec![
+        ("system".to_string(), system_prompt.to_string()),
+    ];
+    for (role, content) in chat_history {
+        messages.push((role.clone(), content.clone()));
+    }
+
+    // Automatic pre-fetch so even small 2B-9B local models answer live web/news prompts accurately
+    if let Some(url) = extract_first_url(user_prompt) {
+        if !cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(InferEvent::ToolStep {
+                tag: "FETCH".to_string(),
+                cmd: format!("fetch_url {}", url),
+                output: vec!["Fetching URL content...".to_string()],
+            });
+            match tool_fetch_url(&url) {
+                Ok(data) => {
+                    let preview: Vec<String> = data.lines().take(8).map(|l| l.chars().take(120).collect()).collect();
+                    let _ = tx.send(InferEvent::ToolStep {
+                        tag: "FETCH OK".to_string(),
+                        cmd: url.clone(),
+                        output: preview,
+                    });
+                    messages.push(("system".to_string(), format!("[TOOL RESULT: fetch_url]\n{}", data)));
+                }
+                Err(e) => {
+                    let _ = tx.send(InferEvent::ToolStep {
+                        tag: "FETCH ERR".to_string(),
+                        cmd: url,
+                        output: vec![e.clone()],
+                    });
+                    messages.push(("system".to_string(), format!("[TOOL ERROR: fetch_url]\n{}", e)));
+                }
+            }
+        }
+    } else if let Some(query) = should_presearch_web(user_prompt) {
+        if !cancel.load(Ordering::Relaxed) {
+            match tool_web_search(&query) {
+                Ok(data) => {
+                    let preview: Vec<String> = data.lines().take(12).map(|l| l.chars().take(120).collect()).collect();
+                    let _ = tx.send(InferEvent::ToolStep {
+                        tag: "WEB".to_string(),
+                        cmd: format!("web_search "{}"", query),
+                        output: preview,
+                    });
+                    messages.push(("system".to_string(), format!("[TOOL RESULT: web_search]\n{}\n\nUse these live results directly to answer the user's request thoroughly.", data)));
+                }
+                Err(e) => {
+                    let _ = tx.send(InferEvent::ToolStep {
+                        tag: "WEB ERR".to_string(),
+                        cmd: format!("web_search "{}"", query),
+                        output: vec![e.clone()],
+                    });
+                    messages.push(("system".to_string(), format!("[TOOL ERROR: web_search]\n{}", e)));
+                }
+            }
+        }
+    }
+
+    messages.push(("user".to_string(), user_prompt.to_string()));
+
+    let max_steps = if is_agent_mode { 4 } else { 2 };
+    let mut final_reply = String::new();
+
+    for _step in 0..max_steps {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Stopped by user.".to_string());
+        }
+        let _ = tx.send(InferEvent::ToolStep {
+            tag: "MODEL".to_string(),
+            cmd: if _step == 0 {
+                format!("Generating answer with {}", model)
+            } else {
+                format!("Refining answer with tool results (step {})", _step + 1)
+            },
+            output: vec!["Calling local llama-server...".to_string()],
+        });
+        let reply = call_llama_messages(server_url, model, &messages, temp, max_tokens)?;
+        let Some((tool_name, tool_arg)) = parse_tool_directive(&reply) else {
+            final_reply = reply;
+            break;
+        };
+
+        let (tag, result_text) = match tool_name.as_str() {
+            "web_search" => match tool_web_search(&tool_arg) {
+                Ok(s) => ("WEB".to_string(), s),
+                Err(e) => ("WEB ERR".to_string(), e),
+            },
+            "fetch_url" => match tool_fetch_url(&tool_arg) {
+                Ok(s) => ("FETCH".to_string(), s),
+                Err(e) => ("FETCH ERR".to_string(), e),
+            },
+            "sandbox_run" | "run" | "bash" | "shell" => {
+                let (ok, out) = tool_sandbox_run_sync(&tool_arg, work_dir, allow_net);
+                (if ok { "EXEC" } else { "EXEC ERR" }.to_string(), out)
+            }
+            "sandbox_pkg" | "pkg" => {
+                let mut parts = tool_arg.split_whitespace();
+                let act = parts.next().unwrap_or("add").to_lowercase();
+                let pkg = parts.next().unwrap_or("");
+                if !is_safe_pkg_name(pkg) {
+                    ("PKG ERR".to_string(), format!("Invalid package name: {}", pkg))
+                } else {
+                    let cmd = if act == "del" || act == "remove" || act == "uninstall" {
+                        format!("apk del {}", pkg)
+                    } else {
+                        format!("apk add --no-cache {}", pkg)
+                    };
+                    let (ok, out) = tool_sandbox_run_sync(&cmd, work_dir, true);
+                    (if ok { "PKG+" } else { "PKG ERR" }.to_string(), out)
+                }
+            }
+            "read_file" => match tool_read_file_safe(&tool_arg, work_dir) {
+                Ok(s) => ("READ".to_string(), s),
+                Err(e) => ("READ ERR".to_string(), e),
+            },
+            "write_file" => match tool_write_file_safe(&tool_arg, work_dir) {
+                Ok(s) => ("WRITE".to_string(), s),
+                Err(e) => ("WRITE ERR".to_string(), e),
+            },
+            other => ("TOOL ERR".to_string(), format!("Unknown tool: {}", other)),
+        };
+
+        let preview: Vec<String> = result_text.lines().take(12).map(|l| l.chars().take(120).collect()).collect();
+        let _ = tx.send(InferEvent::ToolStep {
+            tag: tag.clone(),
+            cmd: format!("{} {}", tool_name, tool_arg.lines().next().unwrap_or("")),
+            output: preview,
+        });
+
+        messages.push(("assistant".to_string(), reply.clone()));
+        messages.push((
+            "user".to_string(),
+            format!("[TOOL RESULT: {}]\n{}\n\nContinue answering the user's request based on this tool output.", tool_name, result_text),
+        ));
+        final_reply = reply;
+    }
+
+    if auto_clean && is_agent_mode {
+        let _ = tool_sandbox_run_sync("rm -rf /tmp/* /var/cache/apk/*", work_dir, false);
+    }
+
+    Ok(final_reply)
+}
+
+fn speak_text_async(raw_text: &str) {
+    let text: String = raw_text
+        .replace("**", "")
+        .replace('*', "")
+        .replace('`', "")
+        .replace('#', "")
+        .trim()
+        .chars()
+        .take(4000)
+        .collect();
+    if text.is_empty() {
+        return;
+    }
+    thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let escaped = text.replace("'", "''").replace('\n', " ");
+            let ps = format!(
+                "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 0; $s.Speak('{}')",
+                escaped
+            );
+            let _ = Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+                .status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("say").arg(&text).status();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let ok = Command::new("espeak-ng").arg(&text).status().map(|s| s.success()).unwrap_or(false)
+                || Command::new("espeak").arg(&text).status().map(|s| s.success()).unwrap_or(false)
+                || Command::new("spd-say").arg(&text).status().map(|s| s.success()).unwrap_or(false);
+            let _ = ok;
+        }
+    });
 }
 
 fn curl_bin() -> &'static str {
@@ -4330,7 +5061,11 @@ impl eframe::App for ForgeApp {
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
                                 let pad = if self.compact_bubbles { 10.0 } else { 14.0 };
-                                for msg in &self.messages {
+                                let mut action_copy: Option<String> = None;
+                                let mut action_edit: Option<String> = None;
+                                let mut action_retry: Option<usize> = None;
+                                let mut action_speak: Option<String> = None;
+                                for (idx, msg) in self.messages.iter().enumerate() {
                                     ui.horizontal(|ui| {
                                         if msg.is_user {
                                             ui.add_space((ui.available_width() * 0.24).max(20.0));
@@ -4341,9 +5076,19 @@ impl eframe::App for ForgeApp {
                                                 .inner_margin(Margin::same(pad))
                                                 .show(ui, |ui| {
                                                     ui.set_max_width(ui.available_width());
-                                                    ui.label(RichText::new(&msg.meta).size(10.5).strong().color(t.muted));
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(RichText::new(&msg.meta).size(10.5).strong().color(t.muted));
+                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                            if ui.small_button("Edit").on_hover_text("Load prompt into box to edit & resend").clicked() {
+                                                                action_edit = Some(msg.text.clone());
+                                                            }
+                                                            if ui.small_button("Copy").on_hover_text("Copy prompt").clicked() {
+                                                                action_copy = Some(msg.text.clone());
+                                                            }
+                                                        });
+                                                    });
                                                     ui.add_space(2.0);
-                                                    ui.label(RichText::new(&msg.text).size(13.5).color(t.fg));
+                                                    ui.add(egui::Label::new(RichText::new(&msg.text).size(13.5).color(t.fg)).wrap());
                                                 });
                                         } else {
                                             egui::Frame::none()
@@ -4356,20 +5101,97 @@ impl eframe::App for ForgeApp {
                                                     ui.horizontal(|ui| {
                                                         ui.label(RichText::new("SPS Forge").size(11.5).strong().color(t.fg));
                                                         pill_badge(ui, &msg.meta, t.accent2);
+                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                            if ui.small_button("Copy").on_hover_text("Copy answer").clicked() {
+                                                                action_copy = Some(msg.text.clone());
+                                                            }
+                                                            if !self.is_generating && ui.small_button("Retry").on_hover_text("Regenerate this answer").clicked() {
+                                                                action_retry = Some(idx);
+                                                            }
+                                                            if ui.small_button("Speak").on_hover_text("Read answer aloud").clicked() {
+                                                                action_speak = Some(msg.text.clone());
+                                                            }
+                                                        });
                                                     });
                                                     ui.add_space(4.0);
-                                                    ui.label(RichText::new(&msg.text).size(13.5).color(t.fg));
+                                                    ui.add(egui::Label::new(RichText::new(&msg.text).size(13.5).color(t.fg)).wrap());
                                                 });
                                         }
                                     });
                                     ui.add_space(10.0);
                                 }
+                                if let Some(txt) = action_copy {
+                                    ui.output_mut(|o| o.copied_text = txt);
+                                    self.toast_msg = "Copied to clipboard!".to_string();
+                                }
+                                if let Some(txt) = action_edit {
+                                    self.prompt = txt;
+                                    self.toast_msg = "Prompt loaded — edit & press Enter!".to_string();
+                                }
+                                if let Some(txt) = action_speak {
+                                    speak_text_async(&txt);
+                                    self.toast_msg = "Reading answer aloud...".to_string();
+                                }
+                                if let Some(idx) = action_retry {
+                                    if let Some(user_prompt) = self.messages[..idx]
+                                        .iter()
+                                        .rev()
+                                        .find(|m| m.is_user)
+                                        .map(|m| m.text.clone())
+                                    {
+                                        self.messages.truncate(idx);
+                                        self.send_prompt_text(user_prompt);
+                                    }
+                                }
                                 if self.is_generating {
                                     let secs = self.gen_started.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
-                                    ui.horizontal(|ui| {
-                                        pill_badge(ui, "RUNNING", t.accent2);
-                                        ui.label(RichText::new(format!("Generating response from {}... ({:.1}s)", self.current_model_display(), secs)).size(12.0).color(t.muted));
-                                    });
+                                    egui::Frame::none()
+                                        .fill(t.card)
+                                        .stroke(Stroke::new(1.0_f32, t.border))
+                                        .rounding(Rounding::same(12.0))
+                                        .inner_margin(Margin::symmetric(12.0, 10.0))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                pill_badge(ui, "WORKING", t.accent2);
+                                                ui.label(RichText::new(format!("Step {} · {:.1}s", self.live_steps.len().max(1), secs)).size(11.5).color(t.muted));
+                                            });
+                                            ui.add_space(6.0);
+                                            for (s_idx, (tag, desc)) in self.live_steps.iter().enumerate() {
+                                                let is_last = s_idx + 1 == self.live_steps.len();
+                                                let dot_col = if is_last { t.accent2 } else { Color32::from_rgb(52, 211, 153) };
+                                                let icon = if is_last { "●" } else { "✓" };
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new(icon).size(11.5).strong().color(dot_col));
+                                                    ui.label(RichText::new(format!("[{}]", tag)).monospace().size(10.5).color(t.muted));
+                                                    ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(if is_last { t.fg } else { t.muted })).wrap());
+                                                });
+                                            }
+                                        });
+                                } else if !self.last_steps.is_empty() {
+                                    let toggle_lbl = if self.steps_expanded {
+                                        format!("▾ Complete ({} steps)", self.last_steps.len())
+                                    } else {
+                                        format!("▸ Complete ({} steps)", self.last_steps.len())
+                                    };
+                                    if ui.small_button(RichText::new(toggle_lbl).size(11.5).color(t.muted)).clicked() {
+                                        self.steps_expanded = !self.steps_expanded;
+                                    }
+                                    if self.steps_expanded {
+                                        egui::Frame::none()
+                                            .fill(t.surface)
+                                            .stroke(Stroke::new(1.0_f32, t.border))
+                                            .rounding(Rounding::same(10.0))
+                                            .inner_margin(Margin::symmetric(12.0, 8.0))
+                                            .show(ui, |ui| {
+                                                for (tag, desc) in &self.last_steps {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(RichText::new("✓").size(11.0).color(Color32::from_rgb(52, 211, 153)));
+                                                        ui.label(RichText::new(format!("[{}]", tag)).monospace().size(10.0).color(t.muted));
+                                                        ui.add(egui::Label::new(RichText::new(desc).size(11.5).color(t.muted)).wrap());
+                                                    });
+                                                }
+                                            });
+                                    }
                                 }
                                 ui.add_space(8.0);
                             });
@@ -4487,6 +5309,7 @@ impl eframe::App for ForgeApp {
                                 (ToolTab::Hash, "Hash / ID"),
                                 (ToolTab::Calc, "Calculator"),
                                 (ToolTab::RamTable, "RAM Planner"),
+                                (ToolTab::AgentTools, "AI Agent Tools"),
                             ] {
                                 let active = self.tool_tab == tb;
                                 let b = egui::Button::new(RichText::new(lbl).size(12.5).strong().color(if active { Color32::WHITE } else { t.fg }))
@@ -4574,6 +5397,26 @@ impl eframe::App for ForgeApp {
                                     }
                                 });
                             }
+                            ToolTab::AgentTools => {
+                                section_card(ui, t, "Built-in AI Agent Tools (16 GB RAM Safe)", "Executed automatically by the AI — zero extra RAM or Docker required.", |ui| {
+                                    let rows = [
+                                        ("web_search", "Live DuckDuckGo & Google News RSS search (no API key, ~50 KB per call)", "READY"),
+                                        ("fetch_url", "Fetches webpage text with script/HTML stripping (capped at 3,500 chars)", "READY"),
+                                        ("sandbox_run", "Runs safe commands in WSL2 Alpine / QEMU / bwrap / Seatbelt (45s guard)", if self.sandbox_net_on { "ONLINE" } else { "AIR-GAPPED" }),
+                                        ("sandbox_pkg", "AI installs/removes Alpine packages safely (validated package names only)", "AI ONLY"),
+                                        ("read_file", "Reads files inside working folder or sandbox scratch dir (3,500 char cap)", "READY"),
+                                        ("write_file", "Creates/updates files safely inside working folder or sandbox scratch dir", "READY"),
+                                    ];
+                                    for (name, desc, status) in rows {
+                                        ui.horizontal(|ui| {
+                                            pill_badge(ui, status, if status == "READY" || status == "ONLINE" { Color32::from_rgb(52, 211, 153) } else { t.accent2 });
+                                            ui.label(RichText::new(name).monospace().strong().size(12.5).color(t.fg));
+                                            ui.label(RichText::new(desc).size(11.5).color(t.muted));
+                                        });
+                                        ui.add_space(6.0);
+                                    }
+                                });
+                            }
                             ToolTab::RamTable => {
                                 section_card(ui, t, "Safe Context Planner (Your RAM)", "Recommended max context window per model size based on your current Available RAM setting.", |ui| {
                                     egui::Grid::new("ram_plan_grid").num_columns(4).spacing([24.0, 10.0]).striped(true).show(ui, |ui| {
@@ -4594,7 +5437,7 @@ impl eframe::App for ForgeApp {
                                 });
                             }
                         }
-                        if !self.tool_out.is_empty() && self.tool_tab != ToolTab::RamTable {
+                        if !self.tool_out.is_empty() && self.tool_tab != ToolTab::RamTable && self.tool_tab != ToolTab::AgentTools {
                             ui.add_space(10.0);
                             egui::Frame::none().fill(t.card).stroke(Stroke::new(1.0_f32, t.border)).rounding(Rounding::same(10.0)).inner_margin(Margin::same(12.0)).show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
