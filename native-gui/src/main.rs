@@ -90,7 +90,6 @@ impl AppMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum ToolTab {
     Tokens,
     Json,
@@ -102,6 +101,7 @@ enum ToolTab {
 
 const WELCOME_DIRS: &[&str] = &["Sweep Left", "Sweep Right", "Dissolve Up"];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Effort {
     Low,
     Medium,
@@ -903,7 +903,7 @@ impl ForgeApp {
         };
         let reply = if self.thinking_on {
             format!(
-                "Ready on {} ({}) using {}.\nReasoning budget: {} ({} tokens) · Permission: {} · Sandbox Internet: {}.\n\nConnect your local inference endpoint at {} to stream live model responses.",
+                "Ready on {} ({}, {}) using {}.\nReasoning budget: {} ({} tokens) · Permission: {} · Sandbox Internet: {}.\n\nConnect your local inference endpoint at {} to stream live model responses.",
                 MODELS[self.selected_model_idx].0,
                 BACKENDS[self.backend_idx],
                 QUANT_FORMATS[self.quant_idx],
@@ -924,7 +924,7 @@ impl ForgeApp {
             )
         };
         self.sandbox_steps.push(SandboxStep {
-            cmd: format!("run --model "{}" --ctx {} --mode {}", MODELS[self.selected_model_idx].0, self.ctx_tokens, self.mode.label().to_lowercase()),
+            cmd: format!("run --model \"{}\" --ctx {} --mode {}", MODELS[self.selected_model_idx].0, self.ctx_tokens, self.mode.label().to_lowercase()),
             output: vec![
                 format!("prompt  : {}", text.chars().take(64).collect::<String>()),
                 format!("backend : {}", BACKENDS[self.backend_idx]),
@@ -1398,7 +1398,7 @@ fn render_mode_card(ui: &mut egui::Ui, m: AppMode, t: ThemePack, is_current: boo
     // Bottom accent bar on hover
     if hovered {
         let bar = Rect::from_min_size(Pos2::new(rect.left() + 24.0, rect.bottom() - 4.5), Vec2::new(rect.width() - 48.0, 3.0));
-        p.rect_filled(bar, Rounding::same(2.0), mc);
+        ui.painter().rect_filled(bar, Rounding::same(2.0), mc);
     }
 
     resp.clicked()
@@ -2284,7 +2284,7 @@ impl eframe::App for ForgeApp {
                             }
                             ToolTab::Json => {
                                 section_card(ui, t, "JSON Formatter & Minifier", "Cleanly indent or compact JSON offline.", |ui| {
-                                    ui.add(egui::TextEdit::multiline(&mut self.tool_text).desired_rows(7).desired_width(ui.available_width()).hint_text("{"name":"sps-forge","offline":true}"));
+                                    ui.add(egui::TextEdit::multiline(&mut self.tool_text).desired_rows(7).desired_width(ui.available_width()).hint_text(r#"{"name":"sps-forge","offline":true}"#));
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         if accent_button(ui, "Pretty Format", t.accent2, Vec2::new(128.0, 32.0)).clicked() {
