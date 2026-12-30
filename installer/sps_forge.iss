@@ -2,7 +2,7 @@
 ; Builds a proper installer with Desktop Shortcut, Start Menu entry, and uninstaller.
 
 #define MyAppName "SPS Forge"
-#define MyAppVersion "2.5.0"
+#define MyAppVersion "2.6.0"
 #define MyAppPublisher "SPS Company"
 #define MyAppURL "https://github.com/spscompany-rikdev/sps-forge"
 #define MyAppExeName "sps_forge_native.exe"
@@ -38,6 +38,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\native-gui\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\sps_forge.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\sps_forge.png"; DestDir: "{app}\assets"; Flags: ignoreversion
+Source: "..\tools\setup_linux_sandbox.py"; DestDir: "{app}\tools"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\assets\sps_forge.ico"

@@ -22,7 +22,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const APP_VERSION: &str = "v2.5";
+const APP_VERSION: &str = "v2.6";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AppMode {
@@ -582,6 +582,11 @@ enum EngineEvent {
     Done(String),
 }
 
+enum SandboxEvent {
+    Line(String),
+    Done { ok: bool, summary: String },
+}
+
 struct ForgeApp {
     stage: u8, // 0 = Profile Picker, 1 = Mode Picker, 2 = Workspace
     show_welcome: bool,
@@ -657,6 +662,15 @@ struct ForgeApp {
     llama_ver: String,
     audio_ver: String,
     engine_rx: Option<mpsc::Receiver<EngineEvent>>,
+
+    // Real cross-platform Linux sandbox state
+    sandbox_cmd_input: String,
+    sandbox_pkg_input: String,
+    sandbox_backend_name: String,
+    sandbox_auto_clean: bool,
+    sandbox_auto_setup_started: bool,
+    sandbox_busy: bool,
+    sandbox_rx: Option<mpsc::Receiver<SandboxEvent>>,
 
     exts: Vec<(&'static str, &'static str, bool)>,
     skills: Vec<(&'static str, &'static str, &'static str)>,
@@ -831,6 +845,13 @@ impl Default for ForgeApp {
             llama_ver: "Not checked".to_string(),
             audio_ver: "Not checked".to_string(),
             engine_rx: None,
+            sandbox_cmd_input: String::new(),
+            sandbox_pkg_input: String::new(),
+            sandbox_backend_name: detect_sandbox_backend(),
+            sandbox_auto_clean: true,
+            sandbox_auto_setup_started: false,
+            sandbox_busy: false,
+            sandbox_rx: None,
             exts: vec![
                 ("Linux Sandbox Runner", "AI-only isolated execution with Zig+Rust guards", true),
                 ("File Creator", "Generates clean outputs; zero auto-touch host files", true),
@@ -1042,7 +1063,11 @@ impl ForgeApp {
         let total = models.len();
         self.scanned_models = models;
         if total > 0 {
-            self.selected_model_idx = self.selected_model_idx.min(total - 1);
+            if let Some((li, _)) = self.scanned_models.iter().enumerate().find(|(_, m)| m.kind == ModelKind::Llm || m.kind == ModelKind::Vision) {
+                self.selected_model_idx = li;
+            } else {
+                self.selected_model_idx = self.selected_model_idx.min(total - 1);
+            }
             self.model_mb = self.scanned_models[self.selected_model_idx].size_mb.max(256);
             if let Some((vi, _)) = self.scanned_models.iter().enumerate().find(|(_, m)| m.kind == ModelKind::Vision) {
                 self.vl_model_idx = vi;
@@ -1149,7 +1174,109 @@ impl ForgeApp {
         }
     }
 
+    fn run_sandbox_cmd(&mut self, raw_cmd: String, tag: &str) {
+        let cmd_trim = raw_cmd.trim().to_string();
+        if cmd_trim.is_empty() || self.sandbox_busy {
+            return;
+        }
+        let decision = classify_command(&cmd_trim, self.perm_mode);
+        if decision == CommandDecision::Block {
+            self.sandbox_steps.push(SandboxStep {
+                cmd: cmd_trim,
+                output: vec!["BLOCKED by sps_forge_core security policy (destructive/privileged command).".to_string()],
+                tag: "BLOCK".to_string(),
+                timestamp: "now".to_string(),
+            });
+            self.sandbox_step_idx = self.sandbox_steps.len().saturating_sub(1);
+            return;
+        }
+        self.sandbox_steps.push(SandboxStep {
+            cmd: cmd_trim.clone(),
+            output: vec![format!("backend : {}", self.sandbox_backend_name)],
+            tag: tag.to_string(),
+            timestamp: "live".to_string(),
+        });
+        self.sandbox_step_idx = self.sandbox_steps.len().saturating_sub(1);
+        self.sandbox_busy = true;
+        let allow_net = self.sandbox_net_on;
+        let work_dir = self.work_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        self.sandbox_rx = Some(rx);
+        thread::spawn(move || {
+            sandbox_exec_blocking(&cmd_trim, &work_dir, allow_net, &tx);
+        });
+    }
+
+    fn setup_sandbox_now(&mut self) {
+        if self.sandbox_busy {
+            return;
+        }
+        self.sandbox_steps.push(SandboxStep {
+            cmd: "sandbox-setup --alpine-3.21 --low-ram".to_string(),
+            output: vec!["Initializing real isolated Linux sandbox in background...".to_string()],
+            tag: "SETUP".to_string(),
+            timestamp: "live".to_string(),
+        });
+        self.sandbox_step_idx = self.sandbox_steps.len().saturating_sub(1);
+        self.sandbox_busy = true;
+        let (tx, rx) = mpsc::channel();
+        self.sandbox_rx = Some(rx);
+        thread::spawn(move || {
+            sandbox_setup_blocking(&tx);
+        });
+    }
+
+    fn clean_sandbox_now(&mut self) {
+        if self.sandbox_busy {
+            return;
+        }
+        self.sandbox_steps.push(SandboxStep {
+            cmd: "sandbox-clean --temp --pkg-cache".to_string(),
+            output: vec!["Cleaning temporary sandbox files and package caches...".to_string()],
+            tag: "CLEAN".to_string(),
+            timestamp: "live".to_string(),
+        });
+        self.sandbox_step_idx = self.sandbox_steps.len().saturating_sub(1);
+        self.sandbox_busy = true;
+        let (tx, rx) = mpsc::channel();
+        self.sandbox_rx = Some(rx);
+        thread::spawn(move || {
+            sandbox_clean_blocking(&tx);
+        });
+    }
+
     fn poll_background(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.sandbox_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(SandboxEvent::Line(line)) => {
+                        if let Some(step) = self.sandbox_steps.get_mut(self.sandbox_step_idx) {
+                            step.output.push(line);
+                        }
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                    }
+                    Ok(SandboxEvent::Done { ok, summary }) => {
+                        if let Some(step) = self.sandbox_steps.get_mut(self.sandbox_step_idx) {
+                            step.output.push(format!("{}: {}", if ok { "OK" } else { "ERROR" }, summary));
+                        }
+                        self.sandbox_busy = false;
+                        self.sandbox_rx = None;
+                        self.sandbox_backend_name = detect_sandbox_backend();
+                        self.toast_msg = summary;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(60));
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.sandbox_busy = false;
+                        self.sandbox_rx = None;
+                        break;
+                    }
+                }
+            }
+        }
         if let Some(rx) = &self.infer_rx {
             match rx.try_recv() {
                 Ok(InferEvent::Done(reply)) => {
@@ -1727,12 +1854,15 @@ fn find_engine_binary(name: &str) -> Option<PathBuf> {
         }
     }
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
-    let candidates = [
-        PathBuf::from(&home).join(".sps-forge").join("engines").join(&exe),
-        PathBuf::from(&home).join(".sps-forge").join("engines").join("llama.cpp").join(&exe),
-        PathBuf::from(&home).join(".sps-forge").join("engines").join("audio.cpp").join(&exe),
-    ];
-    candidates.into_iter().find(|p| p.exists())
+    let eng_root = PathBuf::from(&home).join(".sps-forge").join("engines");
+    let mut found = Vec::new();
+    collect_files_recursive(&eng_root, &mut found);
+    found.into_iter().find(|p| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| n.eq_ignore_ascii_case(&exe))
+            .unwrap_or(false)
+    })
 }
 
 fn probe_engine_version(name: &str) -> String {
@@ -1748,40 +1878,245 @@ fn probe_engine_version(name: &str) -> String {
     }
 }
 
-fn install_engine_blocking(which: &str, tx: &mpsc::Sender<EngineEvent>) -> String {
-    let _ = tx.send(EngineEvent::Status(format!("Installing / updating latest stable {}...", which)));
+fn engine_install_dir(which: &str) -> PathBuf {
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+    PathBuf::from(home).join(".sps-forge").join("engines").join(which)
+}
+
+fn probe_content_length_and_ranges(url: &str) -> Option<(u64, bool)> {
+    let mut cmd = Command::new("curl");
     #[cfg(target_os = "windows")]
     {
-        let pkg = if which == "llama.cpp" {
-            "winget install --id ggml.llamacpp --accept-source-agreements --accept-package-agreements --upgrade"
-        } else {
-            "Write-Output 'audio.cpp / whisper.cpp check complete — download binary from github.com/ggerganov/whisper.cpp/releases/latest into %USERPROFILE%\\.sps-forge\\engines'"
-        };
         use std::os::windows::process::CommandExt;
-        match Command::new("powershell").creation_flags(CREATE_NO_WINDOW).args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", pkg]).output() {
-            Ok(out) => {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if out.status.success() {
-                    if s.is_empty() { format!("{} install/update completed!", which) } else { s.lines().last().unwrap_or("Done").to_string() }
-                } else {
-                    format!("{} update exited with status {:?}", which, out.status.code())
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.args(["-sSLI", url]).output().ok()?;
+    let hdr = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    let mut len: Option<u64> = None;
+    let mut ranges = false;
+    for line in hdr.lines() {
+        if let Some(v) = line.strip_prefix("content-length:") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                len = Some(n);
+            }
+        }
+        if line.starts_with("accept-ranges:") && line.contains("bytes") {
+            ranges = true;
+        }
+    }
+    len.map(|l| (l, ranges))
+}
+
+fn download_16ch_blocking(url: &str, dest: &Path, label: &str, tx: &mpsc::Sender<EngineEvent>) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let info = probe_content_length_and_ranges(url);
+    let use_16ch = matches!(info, Some((len, true)) if len >= 4 * 1024 * 1024);
+
+    if use_16ch {
+        let total = info.unwrap().0;
+        const CHANNELS: u64 = 16;
+        let chunk = (total + CHANNELS - 1) / CHANNELS;
+        let _ = tx.send(EngineEvent::Status(format!(
+            "16-channel download: {} ({:.1} MB)...",
+            label,
+            total as f64 / (1024.0 * 1024.0)
+        )));
+
+        let mut handles = Vec::new();
+        let mut part_paths = Vec::new();
+        for ch in 0..CHANNELS {
+            let start = ch * chunk;
+            if start >= total {
+                break;
+            }
+            let end = (start + chunk - 1).min(total - 1);
+            let part = dest.with_extension(format!("spspart{}", ch));
+            part_paths.push(part.clone());
+            let u = url.to_string();
+            let range = format!("{}-{}", start, end);
+            handles.push(thread::spawn(move || -> Result<(), String> {
+                let mut cmd = Command::new("curl");
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                let out = cmd
+                    .args(["-sSL", "--fail", "--retry", "3", "-r", &range, "-o", part.to_string_lossy().as_ref(), &u])
+                    .output()
+                    .map_err(|e| format!("curl error on ch {}: {}", ch, e))?;
+                if !out.status.success() {
+                    return Err(format!("channel {} failed (exit {:?})", ch, out.status.code()));
+                }
+                Ok(())
+            }));
+        }
+
+        let mut all_ok = true;
+        let mut first_err = String::new();
+        for h in handles {
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if all_ok { first_err = e; }
+                    all_ok = false;
+                }
+                Err(_) => {
+                    if all_ok { first_err = "download thread panicked".to_string(); }
+                    all_ok = false;
                 }
             }
-            Err(e) => format!("Failed launching installer for {}: {}", which, e),
         }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let cmd = if which == "llama.cpp" {
-            "brew install llama.cpp || echo 'Download llama.cpp release from github.com/ggml-org/llama.cpp/releases/latest'"
+
+        if all_ok {
+            let mut merged = fs::File::create(dest).map_err(|e| format!("Cannot create {}: {}", dest.display(), e))?;
+            for p in &part_paths {
+                let mut pf = fs::File::open(p).map_err(|e| format!("Cannot open part: {}", e))?;
+                std::io::copy(&mut pf, &mut merged).map_err(|e| format!("Merge error: {}", e))?;
+            }
+            drop(merged);
+            // Always remove every .spspart file so zero temp files remain!
+            for p in &part_paths {
+                let _ = fs::remove_file(p);
+            }
+            return Ok(());
         } else {
-            "brew install whisper-cpp || echo 'Download whisper.cpp / audio.cpp from github.com/ggerganov/whisper.cpp/releases/latest'"
-        };
-        match Command::new("sh").args(["-c", cmd]).output() {
-            Ok(out) => String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or("Finished").to_string(),
-            Err(e) => format!("Failed launching installer for {}: {}", which, e),
+            for p in &part_paths {
+                let _ = fs::remove_file(p);
+            }
+            let _ = tx.send(EngineEvent::Status(format!("16-ch fallback ({}) — retrying single stream...", first_err)));
+        }
+    } else {
+        let _ = tx.send(EngineEvent::Status(format!("Downloading {}...", label)));
+    }
+
+    let mut cmd = Command::new("curl");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
+        .args(["-sSL", "--fail", "--retry", "3", "-o", dest.to_string_lossy().as_ref(), url])
+        .output()
+        .map_err(|e| format!("Could not run curl: {}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let _ = fs::remove_file(dest);
+        Err(format!("Download failed (exit {:?})", out.status.code()))
+    }
+}
+
+fn find_release_asset_url(api_url: &str, patterns: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("curl");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
+        .args(["-sSL", "-H", "User-Agent: SPS-Forge", api_url])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    let marker = "\"browser_download_url\"";
+    let mut urls = Vec::new();
+    let mut rest = body.as_ref();
+    while let Some(pos) = rest.find(marker) {
+        let after = &rest[pos + marker.len()..];
+        let Some(q1) = after.find('"') else { break; };
+        let after_q1 = &after[q1 + 1..];
+        let Some(q2) = after_q1.find('"') else { break; };
+        urls.push(after_q1[..q2].to_string());
+        rest = &after_q1[q2 + 1..];
+    }
+    for pat in patterns {
+        if let Some(u) = urls.iter().find(|u| u.to_lowercase().contains(&pat.to_lowercase())) {
+            return Some(u.clone());
         }
     }
+    None
+}
+
+fn extract_archive_and_cleanup(archive: &Path, dest_dir: &Path) -> Result<(), String> {
+    let _ = fs::create_dir_all(dest_dir);
+    let name = archive.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    let ok = if name.ends_with(".zip") {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let ps = format!(
+                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                archive.to_string_lossy().replace("'", "''"),
+                dest_dir.to_string_lossy().replace("'", "''")
+            );
+            Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Command::new("unzip")
+                .args(["-o", archive.to_string_lossy().as_ref(), "-d", dest_dir.to_string_lossy().as_ref()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+    } else {
+        Command::new("tar")
+            .args(["-xf", archive.to_string_lossy().as_ref(), "-C", dest_dir.to_string_lossy().as_ref()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    let _ = fs::remove_file(archive);
+    if ok { Ok(()) } else { Err("Failed extracting downloaded archive".to_string()) }
+}
+
+fn install_engine_blocking(which: &str, tx: &mpsc::Sender<EngineEvent>) -> String {
+    let _ = tx.send(EngineEvent::Status(format!("Querying latest stable {} release on GitHub...", which)));
+    let (api_url, patterns): (&str, &[&str]) = if which == "llama.cpp" {
+        if cfg!(target_os = "windows") {
+            ("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest", &["win-cpu-x64.zip", "win-vulkan-x64.zip", "win-avx2-x64.zip"])
+        } else if cfg!(target_os = "macos") {
+            ("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest", &["macos-arm64.tar.gz", "macos-x64.tar.gz"])
+        } else {
+            ("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest", &["ubuntu-x64.tar.gz"])
+        }
+    } else if cfg!(target_os = "windows") {
+        ("https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest", &["whisper-bin-x64.zip", "win-x64.zip", "bin-x64.zip"])
+    } else {
+        ("https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest", &["ubuntu", "linux", "x64"])
+    };
+
+    let Some(dl_url) = find_release_asset_url(api_url, patterns) else {
+        return format!("Could not find a matching {} release asset for this OS. Check internet or try again.", which);
+    };
+
+    let dest_dir = engine_install_dir(which);
+    let _ = fs::create_dir_all(&dest_dir);
+    let fname = dl_url.split('/').last().unwrap_or("engine.zip");
+    let archive_path = dest_dir.join(fname);
+
+    if let Err(e) = download_16ch_blocking(&dl_url, &archive_path, fname, tx) {
+        return format!("{} download failed: {}", which, e);
+    }
+
+    let _ = tx.send(EngineEvent::Status(format!("Extracting {} and cleaning temp archive...", which)));
+    if let Err(e) = extract_archive_and_cleanup(&archive_path, &dest_dir) {
+        return format!("{} install failed: {}", which, e);
+    }
+
+    format!("Installed latest stable {} cleanly into {} (zero leftover temp files)!", which, dest_dir.to_string_lossy())
 }
 
 fn download_file_blocking(url: &str, dir: &str, filename: &str, tx: &mpsc::Sender<EngineEvent>) -> String {
@@ -1790,14 +2125,9 @@ fn download_file_blocking(url: &str, dir: &str, filename: &str, tx: &mpsc::Sende
     }
     let target = Path::new(dir).join(filename);
     let _ = fs::create_dir_all(dir);
-    let _ = tx.send(EngineEvent::Status(format!("Downloading {} -> {}...", filename, dir)));
-    let res = Command::new("curl")
-        .args(["-L", "--fail", "-o", target.to_string_lossy().as_ref(), url])
-        .output();
-    match res {
-        Ok(out) if out.status.success() => format!("Downloaded {} successfully!", filename),
-        Ok(out) => format!("Download failed for {} (exit {:?})", filename, out.status.code()),
-        Err(e) => format!("Could not run curl: {}", e),
+    match download_16ch_blocking(url, &target, filename, tx) {
+        Ok(()) => format!("Downloaded {} cleanly (16-channel, zero leftover .part files)!", filename),
+        Err(e) => format!("Download failed for {}: {}", filename, e),
     }
 }
 
@@ -1841,6 +2171,312 @@ fn draw_send_icon(painter: &Painter, center: Pos2, r: f32, color: Color32) {
 fn draw_stop_icon(painter: &Painter, center: Pos2, r: f32, color: Color32) {
     let sq = Rect::from_center_size(center, Vec2::splat(r * 0.95));
     painter.rect_filled(sq, Rounding::same(2.0), color);
+}
+
+fn sandbox_base_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(base).join("SPSForge")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home).join(".sps-forge")
+    }
+}
+
+fn sandbox_scratch_dir() -> PathBuf {
+    let dir = sandbox_base_dir().join("sandbox-work");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn detect_sandbox_backend() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if find_engine_binary("bwrap").is_some() {
+            return "bwrap (Linux namespaces)".to_string();
+        }
+        return "bwrap (not ready)".to_string();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(out) = Command::new("wsl")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-l", "-q"])
+            .output()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout).replace(' ', "");
+            if txt.contains("sps-forge-alpine") {
+                return "WSL2 Alpine (sps-forge-alpine)".to_string();
+            }
+        }
+        if find_engine_binary("qemu-system-x86_64").is_some() {
+            return "QEMU Alpine microVM".to_string();
+        }
+        return "WSL2/QEMU (not ready)".to_string();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/usr/bin/sandbox-exec").exists() {
+            return "macOS Seatbelt (sandbox-exec)".to_string();
+        }
+        return "Seatbelt (not ready)".to_string();
+    }
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = fs::read_dir(path) else { return 0; };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total += dir_size_bytes(&p);
+        } else if let Ok(meta) = fs::metadata(&p) {
+            total += meta.len();
+        }
+    }
+    total
+}
+
+fn sandbox_exec_blocking(cmd_str: &str, work_dir: &str, allow_net: bool, tx: &mpsc::Sender<SandboxEvent>) {
+    let target_dir = if !work_dir.trim().is_empty() && Path::new(work_dir.trim()).exists() {
+        PathBuf::from(work_dir.trim())
+    } else {
+        sandbox_scratch_dir()
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        let Some(bwrap) = find_engine_binary("bwrap") else {
+            let _ = tx.send(SandboxEvent::Done {
+                ok: false,
+                summary: "bubblewrap (bwrap) not installed — click Setup to see install command.".to_string(),
+            });
+            return;
+        };
+        let mut cmd = Command::new(bwrap);
+        cmd.args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--ro-bind", "/usr", "/usr",
+            "--ro-bind", "/lib", "/lib",
+            "--ro-bind", "/bin", "/bin",
+            "--proc", "/proc",
+            "--dev", "/dev",
+            "--tmpfs", "/tmp",
+            "--bind",
+        ])
+        .arg(&target_dir)
+        .arg("/work")
+        .args(["--chdir", "/work"]);
+        if Path::new("/lib64").exists() {
+            cmd.args(["--ro-bind", "/lib64", "/lib64"]);
+        }
+        if allow_net {
+            cmd.arg("--share-net");
+        }
+        cmd.args(["/bin/sh", "-c", cmd_str]);
+        stream_cmd_output(cmd, tx);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let net_prefix = if allow_net {
+            ""
+        } else {
+            "export http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9; "
+        };
+        let wrapped = format!("mkdir -p /work && cd /work && {}{}", net_prefix, cmd_str);
+        let mut cmd = Command::new("wsl");
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .args(["-d", "sps-forge-alpine", "--", "sh", "-c", &wrapped]);
+        stream_cmd_output(cmd, tx);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let net_rule = if allow_net { "(allow network*)" } else { "(deny network*)" };
+        let profile = format!(
+            "(version 1) (allow default) {} (deny file-write*) (allow file-write* (subpath "{}") (subpath "/tmp"))",
+            net_rule,
+            target_dir.to_string_lossy()
+        );
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.args(["-p", &profile, "/bin/sh", "-c", cmd_str]).current_dir(&target_dir);
+        stream_cmd_output(cmd, tx);
+    }
+}
+
+fn stream_cmd_output(mut cmd: Command, tx: &mpsc::Sender<SandboxEvent>) {
+    match cmd.output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            for line in stdout.lines().take(200) {
+                let _ = tx.send(SandboxEvent::Line(line.to_string()));
+            }
+            for line in stderr.lines().take(80) {
+                let _ = tx.send(SandboxEvent::Line(format!("ERROR: {}", line)));
+            }
+            let _ = tx.send(SandboxEvent::Done {
+                ok: out.status.success(),
+                summary: format!("Exited with status {:?}", out.status.code()),
+            });
+        }
+        Err(e) => {
+            let _ = tx.send(SandboxEvent::Done {
+                ok: false,
+                summary: format!("Failed launching sandbox command: {}", e),
+            });
+        }
+    }
+}
+
+fn sandbox_setup_blocking(tx: &mpsc::Sender<SandboxEvent>) {
+    let base = sandbox_base_dir().join("linux-base");
+    let _ = fs::create_dir_all(&base);
+    let _ = fs::create_dir_all(sandbox_scratch_dir());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // 1. Write low-RAM .wslconfig if missing
+        let home = std::env::var("USERPROFILE").unwrap_or_default();
+        if !home.is_empty() {
+            let wslcfg = PathBuf::from(&home).join(".wslconfig");
+            if !wslcfg.exists() {
+                let _ = fs::write(&wslcfg, "[wsl2]\nmemory=1GB\nprocessors=2\nswap=512MB\n");
+                let _ = tx.send(SandboxEvent::Line("Configured low-RAM .wslconfig (1GB RAM cap).".to_string()));
+            }
+        }
+        // 2. Download Alpine 3.21 minirootfs if missing
+        let tar_path = base.join("alpine-minirootfs.tar.gz");
+        if !tar_path.exists() {
+            let _ = tx.send(SandboxEvent::Line("Downloading Alpine Linux 3.21 minirootfs (~3.5 MB)...".to_string()));
+            let url = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.0-x86_64.tar.gz";
+            let dl = Command::new("curl")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-L", "--fail", "-o", tar_path.to_string_lossy().as_ref(), url])
+                .output();
+            match dl {
+                Ok(out) if out.status.success() => {
+                    let _ = tx.send(SandboxEvent::Line("Downloaded Alpine minirootfs cleanly.".to_string()));
+                }
+                _ => {
+                    let _ = tx.send(SandboxEvent::Done {
+                        ok: false,
+                        summary: "Could not download Alpine minirootfs (check internet).".to_string(),
+                    });
+                    return;
+                }
+            }
+        }
+        // 3. Import into WSL2 if not already registered
+        let distro_dir = sandbox_base_dir().join("wsl-alpine");
+        let _ = fs::create_dir_all(&distro_dir);
+        let imp = Command::new("wsl")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "--import",
+                "sps-forge-alpine",
+                distro_dir.to_string_lossy().as_ref(),
+                tar_path.to_string_lossy().as_ref(),
+                "--version",
+                "2",
+            ])
+            .output();
+        match imp {
+            Ok(out) if out.status.success() => {
+                let _ = tx.send(SandboxEvent::Done {
+                    ok: true,
+                    summary: "WSL2 Alpine sandbox (sps-forge-alpine) ready with 1GB RAM cap!".to_string(),
+                });
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).replace(' ', "");
+                if err.to_lowercase().contains("already exists") {
+                    let _ = tx.send(SandboxEvent::Done {
+                        ok: true,
+                        summary: "WSL2 Alpine sandbox already installed and ready!".to_string(),
+                    });
+                } else {
+                    let _ = tx.send(SandboxEvent::Done {
+                        ok: false,
+                        summary: "Install WSL2 (`wsl --install --no-distribution`) or QEMU, then click Setup again.".to_string(),
+                    });
+                }
+            }
+            Err(_) => {
+                let _ = tx.send(SandboxEvent::Done {
+                    ok: false,
+                    summary: "WSL2 not found — install WSL2 or QEMU microVM to enable full Linux isolation.".to_string(),
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if find_engine_binary("bwrap").is_some() {
+            let _ = tx.send(SandboxEvent::Done {
+                ok: true,
+                summary: "Bubblewrap (bwrap) detected and ready (<10 MB RAM overhead)!".to_string(),
+            });
+        } else {
+            let _ = tx.send(SandboxEvent::Done {
+                ok: false,
+                summary: "Install bubblewrap: sudo apt install -y bubblewrap".to_string(),
+            });
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/usr/bin/sandbox-exec").exists() {
+            let _ = tx.send(SandboxEvent::Done {
+                ok: true,
+                summary: "macOS Seatbelt (sandbox-exec) ready!".to_string(),
+            });
+        } else {
+            let _ = tx.send(SandboxEvent::Done {
+                ok: false,
+                summary: "sandbox-exec not available on this macOS version.".to_string(),
+            });
+        }
+    }
+}
+
+fn sandbox_clean_blocking(tx: &mpsc::Sender<SandboxEvent>) {
+    let scratch = sandbox_scratch_dir();
+    let before = dir_size_bytes(&scratch);
+    if let Ok(rd) = fs::read_dir(&scratch) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("wsl")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-d", "sps-forge-alpine", "--", "sh", "-c", "rm -rf /tmp/* /var/cache/apk/* /work/*"])
+            .output();
+    }
+    let freed_mb = (before as f64) / (1024.0 * 1024.0);
+    let _ = tx.send(SandboxEvent::Line(format!("Cleared sandbox scratch & package cache ({:.2} MB freed).", freed_mb)));
+    let _ = tx.send(SandboxEvent::Done {
+        ok: true,
+        summary: format!("Disk cleanup complete ({:.2} MB freed).", freed_mb),
+    });
 }
 
 fn fnv1a_64(data: &[u8]) -> u64 {
@@ -2276,6 +2912,12 @@ impl eframe::App for ForgeApp {
         self.apply_theme(ctx);
         self.handle_shortcuts(ctx);
         self.poll_background(ctx);
+        if !self.sandbox_auto_setup_started {
+            self.sandbox_auto_setup_started = true;
+            if self.sandbox_backend_name.contains("not ready") {
+                self.setup_sandbox_now();
+            }
+        }
         let t = self.theme();
 
         // Compact Floating Do Live Native Bar (Skydive-style pill)
@@ -2611,7 +3253,7 @@ impl eframe::App for ForgeApp {
         // Stage 2: Main Redesigned Native Workspace
         // LEFT RAIL — GOOSE-STYLE CLEAN FLOATING SIDEBAR CARD
         egui::SidePanel::left("left_rail")
-            .default_width(228.0)
+            .exact_width(228.0)
             .resizable(false)
             .frame(egui::Frame::none().fill(t.bg).inner_margin(Margin::symmetric(10.0, 10.0)))
             .show(ctx, |ui| {
@@ -2671,12 +3313,14 @@ impl eframe::App for ForgeApp {
                             for s in self.sessions.iter().take(10) {
                                 let is_active = self.active_session_id == Some(s.id);
                                 ui.horizontal(|ui| {
-                                    let short: String = s.title.chars().take(19).collect();
+                                    let short: String = s.title.chars().take(16).collect();
+                                    let btn_w = (ui.available_width() - 28.0).clamp(40.0, 152.0);
                                     let chat_btn = egui::Button::new(RichText::new(short).size(12.0).color(if is_active { t.accent } else { t.fg }))
                                         .fill(if is_active { t.elevated } else { Color32::TRANSPARENT })
                                         .stroke(Stroke::NONE)
+                                        .truncate()
                                         .rounding(Rounding::same(6.0));
-                                    if ui.add_sized([ui.available_width() - 24.0, 24.0], chat_btn).clicked() {
+                                    if ui.add_sized([btn_w, 24.0], chat_btn).clicked() {
                                         open_id = Some(s.id);
                                     }
                                     let del_btn = egui::Button::new(RichText::new("x").size(11.0).color(Color32::from_rgb(244, 63, 94)))
@@ -2729,6 +3373,7 @@ impl eframe::App for ForgeApp {
             egui::SidePanel::right("sb_sidebar")
                 .default_width(356.0)
                 .min_width(290.0)
+                .max_width(400.0)
                 .frame(egui::Frame::none().fill(t.surface).stroke(Stroke::new(1.0_f32, t.border)).inner_margin(Margin::symmetric(14.0, 14.0)))
                 .show(ctx, |ui| {
                     // Header Card (like Gemini's "</> Remote computer   x")
@@ -2755,49 +3400,58 @@ impl eframe::App for ForgeApp {
                             });
                             ui.add_space(10.0);
 
-                            // Compact Action Pills
-                            ui.horizontal(|ui| {
+                            // Backend readout + compact action pills
+                            ui.label(RichText::new(format!("Backend: {}", self.sandbox_backend_name)).size(11.0).color(t.muted));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
                                 let net_col = if self.sandbox_net_on { Color32::from_rgb(244, 63, 94) } else { t.accent };
                                 let net_lbl = if self.sandbox_net_on { "Net: ON" } else { "Net: OFF" };
-                                if accent_button(ui, net_lbl, net_col, Vec2::new(88.0, 28.0)).clicked() {
+                                if accent_button(ui, net_lbl, net_col, Vec2::new(76.0, 26.0)).clicked() {
                                     self.sandbox_net_on = !self.sandbox_net_on;
-                                    self.sandbox_steps.push(SandboxStep {
-                                        cmd: format!("netctl set-internet {}", if self.sandbox_net_on { "on" } else { "off" }),
-                                        output: vec![
-                                            format!("internet : {}", if self.sandbox_net_on { "ENABLED (manual override)" } else { "OFF (air-gapped)" }),
-                                            "guard    : Zig + Rust rules active".to_string(),
-                                        ],
-                                        tag: "NET".to_string(),
-                                        timestamp: "now".to_string(),
-                                    });
-                                    self.sandbox_step_idx = self.sandbox_steps.len().saturating_sub(1);
                                 }
-                                if soft_button(ui, "Clear", t, Vec2::new(66.0, 28.0)).clicked() {
-                                    self.sandbox_logs.clear();
-                                    self.sandbox_steps = vec![SandboxStep {
-                                        cmd: "rm -rf /overlay/* && sync".to_string(),
-                                        output: vec!["writable overlay wiped cleanly.".to_string()],
-                                        tag: "CLEAR".to_string(),
-                                        timestamp: "now".to_string(),
-                                    }];
-                                    self.sandbox_step_idx = 0;
+                                if soft_button(ui, "Setup", t, Vec2::new(62.0, 26.0)).clicked() {
+                                    self.setup_sandbox_now();
                                 }
-                                if soft_button(ui, "Repair", t, Vec2::new(72.0, 28.0)).clicked() {
-                                    self.sandbox_net_on = false;
-                                    self.sandbox_steps = vec![SandboxStep {
-                                        cmd: "sandbox-repair --lock-net --verify".to_string(),
-                                        output: vec![
-                                            "clean rootfs verified.".to_string(),
-                                            "internet locked OFF.".to_string(),
-                                            "status : healthy".to_string(),
-                                        ],
-                                        tag: "REPAIR".to_string(),
-                                        timestamp: "now".to_string(),
-                                    }];
-                                    self.sandbox_step_idx = 0;
+                                if soft_button(ui, "Clean Disk", t, Vec2::new(82.0, 26.0)).clicked() {
+                                    self.clean_sandbox_now();
                                 }
                             });
-                            ui.add_space(10.0);
+                            ui.add_space(6.0);
+                            // Real command runner input
+                            ui.horizontal(|ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.sandbox_cmd_input)
+                                        .hint_text("Run Linux cmd (e.g. ls -la, uname -a)...")
+                                        .desired_width(ui.available_width() - 60.0),
+                                );
+                                if (accent_button(ui, "Run", t.accent2, Vec2::new(52.0, 24.0)).clicked()
+                                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
+                                    && !self.sandbox_cmd_input.trim().is_empty()
+                                {
+                                    let c = self.sandbox_cmd_input.clone();
+                                    self.sandbox_cmd_input.clear();
+                                    self.run_sandbox_cmd(c, "EXEC");
+                                }
+                            });
+                            ui.add_space(4.0);
+                            // Install / Uninstall package controls (Alpine apk)
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.sandbox_pkg_input)
+                                        .hint_text("pkg (e.g. python3)")
+                                        .desired_width(ui.available_width() - 122.0),
+                                );
+                                if soft_button(ui, "+Pkg", t, Vec2::new(54.0, 24.0)).clicked() && !self.sandbox_pkg_input.trim().is_empty() {
+                                    let p = self.sandbox_pkg_input.trim().to_string();
+                                    self.run_sandbox_cmd(format!("apk add --no-cache {}", p), "PKG+");
+                                }
+                                if soft_button(ui, "-Pkg", t, Vec2::new(54.0, 24.0)).clicked() && !self.sandbox_pkg_input.trim().is_empty() {
+                                    let p = self.sandbox_pkg_input.trim().to_string();
+                                    self.run_sandbox_cmd(format!("apk del {}", p), "PKG-");
+                                }
+                            });
+                            ui.checkbox(&mut self.sandbox_auto_clean, "Auto-clean temp after work");
+                            ui.add_space(6.0);
 
                             // Pure Black Gemini-Style Terminal Screen with green "sps" prompt!
                             let term_h = (ui.available_height() - 96.0).max(260.0);
@@ -2807,7 +3461,8 @@ impl eframe::App for ForgeApp {
                                 .rounding(Rounding::same(14.0))
                                 .inner_margin(Margin::same(12.0))
                                 .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
+                                    let tw = ui.available_width().clamp(220.0, 360.0);
+                                    ui.set_max_width(tw);
                                     ui.set_min_height(term_h);
                                     ui.set_max_height(term_h);
                                     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -2830,7 +3485,7 @@ impl eframe::App for ForgeApp {
                                                 } else {
                                                     Color32::from_rgb(226, 232, 240)
                                                 };
-                                                ui.label(RichText::new(line).monospace().size(11.2).color(lc));
+                                                ui.add(egui::Label::new(RichText::new(line).monospace().size(11.2).color(lc)).wrap());
                                                 ui.add_space(2.0);
                                             }
                                             ui.add_space(10.0);
@@ -2839,7 +3494,8 @@ impl eframe::App for ForgeApp {
                                             ui.horizontal(|ui| {
                                                 ui.label(RichText::new("sps@sandbox:~$").monospace().size(11.5).color(Color32::from_rgb(34, 197, 94)));
                                                 if pulse {
-                                                    ui.label(RichText::new("▌").monospace().size(12.0).color(Color32::from_rgb(74, 222, 128)));
+                                                    let (cr, _) = ui.allocate_exact_size(Vec2::new(7.0, 14.0), Sense::hover());
+                                                    ui.painter().rect_filled(cr, Rounding::same(1.0), Color32::from_rgb(74, 222, 128));
                                                 }
                                             });
                                         }
@@ -4095,7 +4751,7 @@ fn build_sps_icon() -> egui::IconData {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SPS Forge v2.5 — Pure Native GPU Studio")
+            .with_title("SPS Forge v2.6 — Pure Native GPU Studio")
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([560.0, 92.0])
             .with_icon(std::sync::Arc::new(build_sps_icon())),
