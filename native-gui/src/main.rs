@@ -2423,7 +2423,7 @@ fn run_agent_with_tools(
                     let preview: Vec<String> = data.lines().take(12).map(|l| l.chars().take(120).collect()).collect();
                     let _ = tx.send(InferEvent::ToolStep {
                         tag: "WEB".to_string(),
-                        cmd: format!("web_search "{}"", query),
+                        cmd: format!("web_search \"{}\"", query),
                         output: preview,
                     });
                     messages.push(("system".to_string(), format!("[TOOL RESULT: web_search]\n{}\n\nUse these live results directly to answer the user's request thoroughly.", data)));
@@ -2431,7 +2431,7 @@ fn run_agent_with_tools(
                 Err(e) => {
                     let _ = tx.send(InferEvent::ToolStep {
                         tag: "WEB ERR".to_string(),
-                        cmd: format!("web_search "{}"", query),
+                        cmd: format!("web_search \"{}\"", query),
                         output: vec![e.clone()],
                     });
                     messages.push(("system".to_string(), format!("[TOOL ERROR: web_search]\n{}", e)));
