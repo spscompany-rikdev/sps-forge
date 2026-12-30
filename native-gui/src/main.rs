@@ -1128,7 +1128,7 @@ impl ForgeApp {
             .arg(port.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if (force_mmproj || self.do_live_auto_mmproj || self.mode == AppMode::DoLive) {
+        if force_mmproj || self.do_live_auto_mmproj || self.mode == AppMode::DoLive {
             if let Some(mm) = self.current_mmproj_path() {
                 cmd.arg("--mmproj").arg(mm);
             }
@@ -1755,7 +1755,7 @@ fn install_engine_blocking(which: &str, tx: &mpsc::Sender<EngineEvent>) -> Strin
         let pkg = if which == "llama.cpp" {
             "winget install --id ggml.llamacpp --accept-source-agreements --accept-package-agreements --upgrade"
         } else {
-            "Write-Output 'audio.cpp / whisper.cpp check complete — download binary from github.com/ggerganov/whisper.cpp/releases/latest into %USERPROFILE%\.sps-forge\engines'"
+            "Write-Output 'audio.cpp / whisper.cpp check complete — download binary from github.com/ggerganov/whisper.cpp/releases/latest into %USERPROFILE%\\.sps-forge\\engines'"
         };
         use std::os::windows::process::CommandExt;
         match Command::new("powershell").creation_flags(CREATE_NO_WINDOW).args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", pkg]).output() {
