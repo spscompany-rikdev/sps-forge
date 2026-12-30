@@ -2208,7 +2208,7 @@ fn detect_sandbox_backend() -> String {
             .args(["-l", "-q"])
             .output()
         {
-            let txt = String::from_utf8_lossy(&out.stdout).replace(' ', "");
+            let txt = String::from_utf8_lossy(&out.stdout).replace('\0', "");
             if txt.contains("sps-forge-alpine") {
                 return "WSL2 Alpine (sps-forge-alpine)".to_string();
             }
@@ -2397,7 +2397,7 @@ fn sandbox_setup_blocking(tx: &mpsc::Sender<SandboxEvent>) {
                 });
             }
             Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr).replace(' ', "");
+                let err = String::from_utf8_lossy(&out.stderr).replace('\0', "");
                 if err.to_lowercase().contains("already exists") {
                     let _ = tx.send(SandboxEvent::Done {
                         ok: true,
@@ -2814,7 +2814,7 @@ fn render_profile_card(ui: &mut egui::Ui, profile: &UserProfile, t: ThemePack, i
 }
 
 fn render_mode_card(ui: &mut egui::Ui, m: AppMode, t: ThemePack, is_current: bool) -> bool {
-    let size = Vec2::new(264.0, 152.0);
+    let size = Vec2::new(284.0, 172.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
     let p = ui.painter();
@@ -2830,7 +2830,7 @@ fn render_mode_card(ui: &mut egui::Ui, m: AppMode, t: ThemePack, is_current: boo
     p.text(ic_center, egui::Align2::CENTER_CENTER, m.glyph(), FontId::proportional(16.0), Color32::WHITE);
 
     // Badge top-right
-    let br = Rect::from_min_size(Pos2::new(rect.right() - 80.0, rect.top() + 18.0), Vec2::new(64.0, 20.0));
+    let br = Rect::from_min_size(Pos2::new(rect.right() - 96.0, rect.top() + 18.0), Vec2::new(80.0, 22.0));
     p.rect_filled(br, Rounding::same(10.0), Color32::from_rgba_unmultiplied(mc.r(), mc.g(), mc.b(), 30));
     p.text(br.center(), egui::Align2::CENTER_CENTER, m.badge(), FontId::proportional(9.8), mc);
 
@@ -2843,10 +2843,15 @@ fn render_mode_card(ui: &mut egui::Ui, m: AppMode, t: ThemePack, is_current: boo
         t.fg,
     );
 
-    // Description wrapped via ChildUi
-    let desc_rect = Rect::from_min_max(Pos2::new(rect.left() + 20.0, rect.top() + 92.0), Pos2::new(rect.right() - 18.0, rect.bottom() - 18.0));
+    // Description strictly wrapped & clipped inside the card box
+    let desc_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 18.0, rect.top() + 94.0),
+        Pos2::new(rect.right() - 18.0, rect.bottom() - 14.0),
+    );
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(desc_rect), |ui| {
-        ui.label(RichText::new(m.desc()).size(12.0).color(t.muted));
+        ui.set_clip_rect(desc_rect);
+        ui.set_max_width(desc_rect.width());
+        ui.add(egui::Label::new(RichText::new(m.desc()).size(11.8).color(t.muted)).wrap());
     });
 
     // Bottom accent bar on hover
@@ -3129,12 +3134,32 @@ impl eframe::App for ForgeApp {
                         ui.add_space(((ui.available_width() - row_w) * 0.5).max(16.0));
                         ui.spacing_mut().item_spacing.x = 18.0;
                         let mut picked: Option<UserProfile> = None;
-                        for prof in &self.profiles {
-                            if render_profile_card(ui, prof, t, prof.name == self.active_profile.name) {
-                                picked = Some(prof.clone());
-                            }
+                        let mut del_idx: Option<usize> = None;
+                        let can_delete = self.profiles.len() > 1;
+                        for (idx, prof) in self.profiles.iter().enumerate() {
+                            ui.vertical(|ui| {
+                                if render_profile_card(ui, prof, t, prof.name == self.active_profile.name) {
+                                    picked = Some(prof.clone());
+                                }
+                                if can_delete {
+                                    ui.add_space(4.0);
+                                    let del_btn = egui::Button::new(RichText::new("Delete").size(11.0).color(Color32::from_rgb(244, 63, 94)))
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(244, 63, 94, 90)))
+                                        .rounding(Rounding::same(8.0));
+                                    if ui.add_sized([180.0, 22.0], del_btn).clicked() {
+                                        del_idx = Some(idx);
+                                    }
+                                }
+                            });
                         }
-                        if let Some(p) = picked {
+                        if let Some(idx) = del_idx {
+                            let removed = self.profiles.remove(idx);
+                            if self.active_profile.name == removed.name {
+                                self.active_profile = self.profiles[0].clone();
+                            }
+                            self.toast_msg = format!("Deleted profile: {}", removed.name);
+                        } else if let Some(p) = picked {
                             self.active_profile = p;
                             self.stage = 1;
                         }
@@ -3223,7 +3248,7 @@ impl eframe::App for ForgeApp {
                     ui.add_space(28.0);
 
                     let modes = AppMode::all();
-                    let grid_w = 3.0 * 264.0 + 2.0 * 18.0;
+                    let grid_w = 3.0 * 284.0 + 2.0 * 18.0;
                     for row in 0..2 {
                         ui.horizontal(|ui| {
                             ui.add_space(((ui.available_width() - grid_w) * 0.5).max(16.0));
