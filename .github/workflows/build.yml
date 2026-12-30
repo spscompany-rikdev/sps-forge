@@ -3,9 +3,20 @@ name: SPS Forge Build (Windows / macOS / Linux)
 on:
   push:
     branches: [ main ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      build_macos:
+        description: "Include macOS ARM64 runners (can queue longer on free tier)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: sps-forge-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test-and-check:
@@ -42,9 +53,6 @@ jobs:
           - os: ubuntu-latest
             id: linux-x64
             ext: tar.gz
-          - os: macos-latest
-            id: macos-arm64
-            ext: tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -77,27 +85,6 @@ jobs:
           name: SPS_Forge_${{ matrix.id }}
           path: out/*
 
-  desktop-tauri:
-    needs: test-and-check
-    if: github.event_name == 'workflow_dispatch'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ windows-latest, ubuntu-latest, macos-latest ]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install Linux webkit2gtk dependencies
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      - name: Build native Tauri v2 desktop app
-        uses: tauri-apps/tauri-action@v0
-        with:
-          projectPath: desktop
-
   native-gpu:
     needs: test-and-check
     strategy:
@@ -109,9 +96,6 @@ jobs:
             bin: native-gui/target/release/sps_forge_native.exe
           - os: ubuntu-latest
             id: linux-x64
-            bin: native-gui/target/release/sps_forge_native
-          - os: macos-latest
-            id: macos-arm64
             bin: native-gui/target/release/sps_forge_native
     runs-on: ${{ matrix.os }}
     steps:
@@ -128,3 +112,43 @@ jobs:
         with:
           name: SPS_Forge_Native_${{ matrix.id }}
           path: ${{ matrix.bin }}
+
+  macos-release:
+    needs: test-and-check
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.build_macos)
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.14.0
+      - name: Build native GPU app (macOS ARM64)
+        run: cargo build --release --manifest-path native-gui/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SPS_Forge_Native_macos-arm64
+          path: native-gui/target/release/sps_forge_native
+
+  desktop-tauri:
+    needs: test-and-check
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-latest, ubuntu-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux webkit2gtk dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Build native Tauri v2 desktop app
+        uses: tauri-apps/tauri-action@v0
+        with:
+          projectPath: desktop
