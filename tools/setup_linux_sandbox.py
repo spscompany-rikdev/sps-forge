@@ -46,7 +46,18 @@ def cmd_status(base_dir: Path) -> int:
     if ok:
         print(f"Size           : {tar_path.stat().st_size / (1024 * 1024):.2f} MB")
         print(f"SHA-256        : {sha256_file(tar_path)}")
-    print(f"QEMU available : {'YES' if shutil.which('qemu-system-x86_64') else 'NO'}")
+    qemu_path = shutil.which("qemu-system-x86_64") or shutil.which("qemu-system-x86_64.exe")
+    if not qemu_path and os.name == "nt":
+        for cand in [
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "qemu" / "qemu-system-x86_64.exe",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "qemu" / "qemu-system-x86_64.exe",
+            Path(r"C:\qemu\qemu-system-x86_64.exe"),
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "qemu" / "qemu-system-x86_64.exe",
+        ]:
+            if cand.exists():
+                qemu_path = str(cand)
+                break
+    print(f"QEMU available : {'YES (' + qemu_path + ')' if qemu_path else 'NO'}")
     print(f"WSL2 available : {'YES' if shutil.which('wsl') else 'NO'}")
     print(f"bwrap available: {'YES' if shutil.which('bwrap') else 'NO'}")
     return 0

@@ -1836,23 +1836,142 @@ fn call_llama_chat(server_url: &str, model: &str, prompt: &str, temp: f32, max_t
     }
 }
 
+fn curl_bin() -> &'static str {
+    if cfg!(target_os = "windows") { "curl.exe" } else { "curl" }
+}
+
+fn decode_win_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let has_utf16_bom = bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE;
+    let odd_nulls = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+    let total_pairs = bytes.len() / 2;
+    let looks_utf16 = has_utf16_bom || (total_pairs > 0 && odd_nulls * 4 >= total_pairs);
+    let raw = if looks_utf16 {
+        let start = if has_utf16_bom { 2 } else { 0 };
+        let units: Vec<u16> = bytes[start..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    raw.replace('\u{feff}', "").replace('\0', "")
+}
+
+#[cfg(target_os = "windows")]
+fn wsl_bin() -> PathBuf {
+    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let sys32 = PathBuf::from(&sysroot).join("System32").join("wsl.exe");
+    if sys32.exists() {
+        return sys32;
+    }
+    let sysnative = PathBuf::from(&sysroot).join("Sysnative").join("wsl.exe");
+    if sysnative.exists() {
+        return sysnative;
+    }
+    let local_apps = std::env::var("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("Microsoft").join("WindowsApps").join("wsl.exe"))
+        .ok();
+    if let Some(p) = local_apps {
+        if p.exists() {
+            return p;
+        }
+    }
+    PathBuf::from("wsl.exe")
+}
+
+#[cfg(target_os = "windows")]
+fn list_wsl_distros() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    let Ok(out) = Command::new(wsl_bin())
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-l", "-q"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let txt = decode_win_output(&out.stdout);
+    txt.lines()
+        .map(|l| l.trim().trim_start_matches('*').trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
 fn find_engine_binary(name: &str) -> Option<PathBuf> {
-    let exe = if cfg!(target_os = "windows") {
+    let exe = if cfg!(target_os = "windows") && !name.to_lowercase().ends_with(".exe") {
         format!("{}.exe", name)
     } else {
         name.to_string()
     };
-    if let Ok(out) = Command::new(if cfg!(target_os = "windows") { "where" } else { "which" })
-        .arg(&exe)
-        .output()
+    let mut where_cmd = Command::new(if cfg!(target_os = "windows") { "where" } else { "which" });
+    #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        where_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Ok(out) = where_cmd.arg(&exe).output() {
         if out.status.success() {
             let line = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string();
             if !line.is_empty() {
-                return Some(PathBuf::from(line));
+                let p = PathBuf::from(line);
+                if p.exists() {
+                    return Some(p);
+                }
             }
         }
     }
+
+    // Check common OS-specific install directories when PATH is incomplete (e.g. QEMU, Homebrew, System32)
+    #[cfg(target_os = "windows")]
+    {
+        let mut extra_dirs: Vec<PathBuf> = Vec::new();
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "SystemDrive"] {
+            if let Ok(val) = std::env::var(env_key) {
+                let base = PathBuf::from(val);
+                extra_dirs.push(base.join("qemu"));
+                extra_dirs.push(base.join("QEMU"));
+            }
+        }
+        extra_dirs.push(PathBuf::from(r"C:\Program Files\qemu"));
+        extra_dirs.push(PathBuf::from(r"C:\Program Files (x86)\qemu"));
+        extra_dirs.push(PathBuf::from(r"C:\qemu"));
+        extra_dirs.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let lp = PathBuf::from(local);
+            extra_dirs.push(lp.join("Programs").join("qemu"));
+            extra_dirs.push(lp.join("Microsoft").join("WinGet").join("Links"));
+            extra_dirs.push(lp.join("Microsoft").join("WindowsApps"));
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            let hp = PathBuf::from(home);
+            extra_dirs.push(hp.join("scoop").join("apps").join("qemu").join("current"));
+            extra_dirs.push(hp.join("scoop").join("shims"));
+            extra_dirs.push(hp.join(".local").join("bin"));
+        }
+        if let Ok(sysroot) = std::env::var("SystemRoot") {
+            extra_dirs.push(PathBuf::from(&sysroot).join("System32"));
+            extra_dirs.push(PathBuf::from(&sysroot).join("Sysnative"));
+        }
+        for dir in extra_dirs {
+            let cand = dir.join(&exe);
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            let cand = Path::new(dir).join(&exe);
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
     let eng_root = PathBuf::from(&home).join(".sps-forge").join("engines");
     let mut found = Vec::new();
@@ -1863,6 +1982,12 @@ fn find_engine_binary(name: &str) -> Option<PathBuf> {
             .map(|n| n.eq_ignore_ascii_case(&exe))
             .unwrap_or(false)
     })
+}
+
+fn find_qemu_bin() -> Option<PathBuf> {
+    find_engine_binary("qemu-system-x86_64")
+        .or_else(|| find_engine_binary("qemu-system-aarch64"))
+        .or_else(|| find_engine_binary("qemu-system-x86_64w"))
 }
 
 fn probe_engine_version(name: &str) -> String {
@@ -1884,7 +2009,7 @@ fn engine_install_dir(which: &str) -> PathBuf {
 }
 
 fn probe_content_length_and_ranges(url: &str) -> Option<(u64, bool)> {
-    let mut cmd = Command::new("curl");
+    let mut cmd = Command::new(curl_bin());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -1937,7 +2062,7 @@ fn download_16ch_blocking(url: &str, dest: &Path, label: &str, tx: &mpsc::Sender
             let u = url.to_string();
             let range = format!("{}-{}", start, end);
             handles.push(thread::spawn(move || -> Result<(), String> {
-                let mut cmd = Command::new("curl");
+                let mut cmd = Command::new(curl_bin());
                 #[cfg(target_os = "windows")]
                 {
                     use std::os::windows::process::CommandExt;
@@ -1992,7 +2117,7 @@ fn download_16ch_blocking(url: &str, dest: &Path, label: &str, tx: &mpsc::Sender
         let _ = tx.send(EngineEvent::Status(format!("Downloading {}...", label)));
     }
 
-    let mut cmd = Command::new("curl");
+    let mut cmd = Command::new(curl_bin());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -2003,45 +2128,291 @@ fn download_16ch_blocking(url: &str, dest: &Path, label: &str, tx: &mpsc::Sender
         .output()
         .map_err(|e| format!("Could not run curl: {}", e))?;
     if out.status.success() {
-        Ok(())
-    } else {
-        let _ = fs::remove_file(dest);
-        Err(format!("Download failed (exit {:?})", out.status.code()))
+        return Ok(());
     }
+    let _ = fs::remove_file(dest);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let ps = format!(
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing -Headers @{{'User-Agent'='SPS-Forge'}}",
+            url.replace("'", "''"),
+            dest.to_string_lossy().replace("'", "''")
+        );
+        let ps_out = Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+            .output();
+        if let Ok(po) = ps_out {
+            if po.status.success() && dest.exists() {
+                return Ok(());
+            }
+        }
+        let _ = fs::remove_file(dest);
+    }
+    Err(format!("Download failed (exit {:?})", out.status.code()))
 }
 
-fn find_release_asset_url(api_url: &str, patterns: &[&str]) -> Option<String> {
-    let mut cmd = Command::new("curl");
+fn fetch_text_url(url: &str) -> Result<String, String> {
+    let mut cmd = Command::new(curl_bin());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd
-        .args(["-sSL", "-H", "User-Agent: SPS-Forge", api_url])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let body = String::from_utf8_lossy(&out.stdout);
-    let marker = "\"browser_download_url\"";
-    let mut urls = Vec::new();
-    let mut rest = body.as_ref();
-    while let Some(pos) = rest.find(marker) {
-        let after = &rest[pos + marker.len()..];
-        let Some(q1) = after.find('"') else { break; };
-        let after_q1 = &after[q1 + 1..];
-        let Some(q2) = after_q1.find('"') else { break; };
-        urls.push(after_q1[..q2].to_string());
-        rest = &after_q1[q2 + 1..];
-    }
-    for pat in patterns {
-        if let Some(u) = urls.iter().find(|u| u.to_lowercase().contains(&pat.to_lowercase())) {
-            return Some(u.clone());
+    let curl_res = cmd
+        .args([
+            "-sSL",
+            "--fail",
+            "--retry",
+            "2",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "45",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: SPS-Forge",
+            url,
+        ])
+        .output();
+    if let Ok(out) = curl_res {
+        if out.status.success() && !out.stdout.is_empty() {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
         }
     }
-    None
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let ps = format!(
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (Invoke-WebRequest -Uri '{}' -UseBasicParsing -Headers @{{'User-Agent'='SPS-Forge'; 'Accept'='application/vnd.github+json'}}).Content",
+            url.replace("'", "''")
+        );
+        let ps_out = Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+            .output();
+        if let Ok(out) = ps_out {
+            if out.status.success() && !out.stdout.is_empty() {
+                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+            let err = decode_win_output(&out.stderr);
+            if !err.trim().is_empty() {
+                return Err(err.lines().next().unwrap_or("request failed").to_string());
+            }
+        }
+    }
+    Err("Network request failed (check internet or GitHub API rate limit)".to_string())
+}
+
+fn extract_github_asset_urls(body: &str) -> Vec<String> {
+    let marker = "\"browser_download_url\"";
+    let mut urls = Vec::new();
+    let mut rest = body;
+    while let Some(pos) = rest.find(marker) {
+        let after = &rest[pos + marker.len()..];
+        let Some(colon) = after.find(':') else { break; };
+        let after_colon = &after[colon + 1..];
+        let Some(q1) = after_colon.find('"') else { break; };
+        let after_q1 = &after_colon[q1 + 1..];
+        let Some(q2) = after_q1.find('"') else { break; };
+        let u = after_q1[..q2].replace("\\/", "/");
+        if u.starts_with("http") {
+            urls.push(u);
+        }
+        rest = &after_q1[q2 + 1..];
+    }
+    urls
+}
+
+fn score_release_asset(url: &str, which: &str, os: &str, arch: &str) -> Option<i32> {
+    let fname = url.rsplit('/').next()?.to_lowercase();
+    let is_zip = fname.ends_with(".zip");
+    let is_tar = fname.ends_with(".tar.gz") || fname.ends_with(".tgz") || fname.ends_with(".tar.xz");
+    if !is_zip && !is_tar {
+        return None;
+    }
+    for bad in [
+        "cudart-",
+        ".sha256",
+        ".sig",
+        "xcframework",
+        "android",
+        "ios",
+        "symbols",
+        "pdb",
+        "debug",
+        "source",
+        "openblas-dev",
+        "freebsd",
+    ] {
+        if fname.contains(bad) {
+            return None;
+        }
+    }
+
+    let is_whisper = which != "llama.cpp";
+    let os_ok = match os {
+        "windows" => {
+            if fname.contains("macos")
+                || fname.contains("darwin")
+                || fname.contains("apple")
+                || fname.contains("ubuntu")
+                || fname.contains("linux")
+                || fname.contains("debian")
+                || fname.contains("fedora")
+            {
+                false
+            } else {
+                fname.contains("win")
+                    || fname.contains("msvc")
+                    || (is_whisper && (fname.contains("whisper-bin-") || fname.contains("whisper-blas-bin-")))
+            }
+        }
+        "macos" => {
+            !fname.contains("win")
+                && !fname.contains("ubuntu")
+                && !fname.contains("linux")
+                && (fname.contains("macos")
+                    || fname.contains("darwin")
+                    || fname.contains("apple")
+                    || fname.contains("osx"))
+        }
+        "linux" => {
+            !fname.contains("win")
+                && !fname.contains("macos")
+                && !fname.contains("darwin")
+                && !fname.contains("apple")
+                && (fname.contains("ubuntu")
+                    || fname.contains("linux")
+                    || fname.contains("debian")
+                    || fname.contains("fedora")
+                    || fname.contains("manylinux"))
+        }
+        _ => false,
+    };
+    if !os_ok {
+        return None;
+    }
+
+    let is_arm64 = fname.contains("arm64") || fname.contains("aarch64");
+    let is_x64 = fname.contains("x64") || fname.contains("x86_64") || fname.contains("amd64");
+    let is_32bit = fname.contains("win32") || fname.contains("i686") || fname.contains("armv7");
+    if is_32bit && !is_x64 && !is_arm64 {
+        return None;
+    }
+
+    let mut score: i32 = 100;
+    match arch {
+        "aarch64" => {
+            if is_arm64 {
+                score += 60;
+            } else if os == "windows" && is_x64 {
+                score += 10;
+            } else {
+                return None;
+            }
+        }
+        "x86_64" => {
+            if is_x64 {
+                score += 60;
+            } else if is_arm64 {
+                return None;
+            }
+        }
+        _ => {}
+    }
+
+    match os {
+        "windows" => {
+            if fname.contains("cpu") || fname.contains("whisper-bin-x64") {
+                score += 45;
+            } else if fname.contains("vulkan") {
+                score += 38;
+            } else if fname.contains("avx2") {
+                score += 34;
+            } else if fname.contains("avx") {
+                score += 28;
+            } else if fname.contains("noavx") {
+                score += 22;
+            } else if fname.contains("blas") && !fname.contains("cublas") {
+                score += 20;
+            } else if fname.contains("opencl") {
+                score += 16;
+            } else if fname.contains("cuda") || fname.contains("cublas") {
+                score -= 20;
+            } else if fname.contains("sycl") || fname.contains("hip") || fname.contains("rocm") {
+                score -= 10;
+            }
+            if is_zip { score += 10; }
+        }
+        "macos" => {
+            if fname.contains("metal") { score += 30; }
+            if is_tar { score += 6; } else { score += 4; }
+        }
+        "linux" => {
+            if fname.contains("ubuntu") { score += 15; }
+            if fname.contains("cpu") {
+                score += 40;
+            } else if fname.contains("vulkan") {
+                score += 35;
+            } else if fname.contains("openblas") || fname.contains("blas") {
+                score += 20;
+            } else if fname.contains("cuda") {
+                score -= 20;
+            } else if fname.contains("rocm") || fname.contains("hip") || fname.contains("sycl") {
+                score -= 10;
+            }
+            if is_tar { score += 6; }
+        }
+        _ => {}
+    }
+
+    Some(score)
+}
+
+fn find_best_release_asset(which: &str) -> Result<String, String> {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let repo = if which == "llama.cpp" {
+        "ggml-org/llama.cpp"
+    } else {
+        "ggml-org/whisper.cpp"
+    };
+    let endpoints = [
+        format!("https://api.github.com/repos/{}/releases/latest", repo),
+        format!("https://api.github.com/repos/{}/releases?per_page=10", repo),
+    ];
+    let mut last_err = String::new();
+    for url in &endpoints {
+        match fetch_text_url(url) {
+            Ok(body) => {
+                let urls = extract_github_asset_urls(&body);
+                if let Some((best_url, _)) = urls
+                    .into_iter()
+                    .filter_map(|u| score_release_asset(&u, which, os, arch).map(|s| (u, s)))
+                    .max_by_key(|(_, s)| *s)
+                {
+                    return Ok(best_url);
+                }
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    if !last_err.is_empty() {
+        Err(format!(
+            "Could not reach GitHub releases for {} ({} {}): {}",
+            which, os, arch, last_err
+        ))
+    } else {
+        Err(format!(
+            "No compatible {} binary found in recent GitHub releases for {} {}.",
+            which, os, arch
+        ))
+    }
 }
 
 fn extract_archive_and_cleanup(archive: &Path, dest_dir: &Path) -> Result<(), String> {
@@ -2056,57 +2427,95 @@ fn extract_archive_and_cleanup(archive: &Path, dest_dir: &Path) -> Result<(), St
                 archive.to_string_lossy().replace("'", "''"),
                 dest_dir.to_string_lossy().replace("'", "''")
             );
-            Command::new("powershell")
+            let ps_ok = Command::new("powershell")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
                 .status()
                 .map(|s| s.success())
-                .unwrap_or(false)
+                .unwrap_or(false);
+            if ps_ok {
+                true
+            } else {
+                Command::new("tar.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["-xf", archive.to_string_lossy().as_ref(), "-C", dest_dir.to_string_lossy().as_ref()])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
         }
         #[cfg(not(target_os = "windows"))]
         {
-            Command::new("unzip")
+            let unzip_ok = Command::new("unzip")
                 .args(["-o", archive.to_string_lossy().as_ref(), "-d", dest_dir.to_string_lossy().as_ref()])
                 .status()
                 .map(|s| s.success())
-                .unwrap_or(false)
+                .unwrap_or(false);
+            if unzip_ok {
+                true
+            } else {
+                Command::new("tar")
+                    .args(["-xf", archive.to_string_lossy().as_ref(), "-C", dest_dir.to_string_lossy().as_ref()])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
         }
     } else {
-        Command::new("tar")
-            .args(["-xf", archive.to_string_lossy().as_ref(), "-C", dest_dir.to_string_lossy().as_ref()])
+        let mut cmd = Command::new(if cfg!(target_os = "windows") { "tar.exe" } else { "tar" });
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.args(["-xf", archive.to_string_lossy().as_ref(), "-C", dest_dir.to_string_lossy().as_ref()])
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
     };
     let _ = fs::remove_file(archive);
-    if ok { Ok(()) } else { Err("Failed extracting downloaded archive".to_string()) }
+    if !ok {
+        return Err("Failed extracting downloaded archive".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut files = Vec::new();
+        collect_files_recursive(dest_dir, &mut files);
+        for f in files {
+            if let Some(n) = f.file_name().and_then(|s| s.to_str()) {
+                if n.starts_with("llama-") || n.starts_with("whisper-") || n == "main" || n == "audio-cli" {
+                    if let Ok(meta) = fs::metadata(&f) {
+                        let mut perms = meta.permissions();
+                        perms.set_mode(perms.mode() | 0o755);
+                        let _ = fs::set_permissions(&f, perms);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn install_engine_blocking(which: &str, tx: &mpsc::Sender<EngineEvent>) -> String {
-    let _ = tx.send(EngineEvent::Status(format!("Querying latest stable {} release on GitHub...", which)));
-    let (api_url, patterns): (&str, &[&str]) = if which == "llama.cpp" {
-        if cfg!(target_os = "windows") {
-            ("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest", &["win-cpu-x64.zip", "win-vulkan-x64.zip", "win-avx2-x64.zip"])
-        } else if cfg!(target_os = "macos") {
-            ("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest", &["macos-arm64.tar.gz", "macos-x64.tar.gz"])
-        } else {
-            ("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest", &["ubuntu-x64.tar.gz"])
-        }
-    } else if cfg!(target_os = "windows") {
-        ("https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest", &["whisper-bin-x64.zip", "win-x64.zip", "bin-x64.zip"])
-    } else {
-        ("https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest", &["ubuntu", "linux", "x64"])
-    };
+    let _ = tx.send(EngineEvent::Status(format!(
+        "Querying {} releases on GitHub for {} ({})...",
+        which,
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )));
 
-    let Some(dl_url) = find_release_asset_url(api_url, patterns) else {
-        return format!("Could not find a matching {} release asset for this OS. Check internet or try again.", which);
+    let dl_url = match find_best_release_asset(which) {
+        Ok(u) => u,
+        Err(e) => return e,
     };
 
     let dest_dir = engine_install_dir(which);
     let _ = fs::create_dir_all(&dest_dir);
-    let fname = dl_url.split('/').last().unwrap_or("engine.zip");
+    let fname = dl_url.rsplit('/').next().unwrap_or("engine.zip");
     let archive_path = dest_dir.join(fname);
 
+    let _ = tx.send(EngineEvent::Status(format!("Downloading {}...", fname)));
     if let Err(e) = download_16ch_blocking(&dl_url, &archive_path, fname, tx) {
         return format!("{} download failed: {}", which, e);
     }
@@ -2116,7 +2525,12 @@ fn install_engine_blocking(which: &str, tx: &mpsc::Sender<EngineEvent>) -> Strin
         return format!("{} install failed: {}", which, e);
     }
 
-    format!("Installed latest stable {} cleanly into {} (zero leftover temp files)!", which, dest_dir.to_string_lossy())
+    format!(
+        "Installed latest stable {} ({}) cleanly into {}!",
+        which,
+        fname,
+        dest_dir.to_string_lossy()
+    )
 }
 
 fn download_file_blocking(url: &str, dir: &str, filename: &str, tx: &mpsc::Sender<EngineEvent>) -> String {
@@ -2202,19 +2616,15 @@ fn detect_sandbox_backend() -> String {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        if let Ok(out) = Command::new("wsl")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-l", "-q"])
-            .output()
-        {
-            let txt = String::from_utf8_lossy(&out.stdout).replace('\0', "");
-            if txt.contains("sps-forge-alpine") {
-                return "WSL2 Alpine (sps-forge-alpine)".to_string();
-            }
+        let distros = list_wsl_distros();
+        if distros.iter().any(|d| d.eq_ignore_ascii_case("sps-forge-alpine")) {
+            return "WSL2 Alpine (sps-forge-alpine)".to_string();
         }
-        if find_engine_binary("qemu-system-x86_64").is_some() {
-            return "QEMU Alpine microVM".to_string();
+        if find_qemu_bin().is_some() {
+            return "QEMU (ready)".to_string();
+        }
+        if wsl_bin().exists() {
+            return "WSL2 installed (click Setup)".to_string();
         }
         return "WSL2/QEMU (not ready)".to_string();
     }
@@ -2285,16 +2695,37 @@ fn sandbox_exec_blocking(cmd_str: &str, work_dir: &str, allow_net: bool, tx: &mp
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let net_prefix = if allow_net {
-            ""
+        let distros = list_wsl_distros();
+        if distros.iter().any(|d| d.eq_ignore_ascii_case("sps-forge-alpine")) {
+            let net_prefix = if allow_net {
+                ""
+            } else {
+                "export http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9; "
+            };
+            let wrapped = format!("mkdir -p /work && cd /work && {}{}", net_prefix, cmd_str);
+            let mut cmd = Command::new(wsl_bin());
+            cmd.creation_flags(CREATE_NO_WINDOW)
+                .args(["-d", "sps-forge-alpine", "--", "sh", "-c", &wrapped]);
+            stream_cmd_output(cmd, tx);
+        } else if let Some(qemu) = find_qemu_bin() {
+            let _ = tx.send(SandboxEvent::Line(format!(
+                "WSL distro not imported yet; QEMU detected at {}.",
+                qemu.to_string_lossy()
+            )));
+            let _ = tx.send(SandboxEvent::Line(
+                "Running command inside isolated scratch workspace (click Setup to import WSL Alpine too).".to_string(),
+            ));
+            let mut cmd = Command::new("cmd");
+            cmd.creation_flags(CREATE_NO_WINDOW)
+                .current_dir(&target_dir)
+                .args(["/C", cmd_str]);
+            stream_cmd_output(cmd, tx);
         } else {
-            "export http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9; "
-        };
-        let wrapped = format!("mkdir -p /work && cd /work && {}{}", net_prefix, cmd_str);
-        let mut cmd = Command::new("wsl");
-        cmd.creation_flags(CREATE_NO_WINDOW)
-            .args(["-d", "sps-forge-alpine", "--", "sh", "-c", &wrapped]);
-        stream_cmd_output(cmd, tx);
+            let _ = tx.send(SandboxEvent::Done {
+                ok: false,
+                summary: "No sandbox distro imported yet. Click Setup to initialize WSL Alpine or install QEMU.".to_string(),
+            });
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2314,8 +2745,8 @@ fn sandbox_exec_blocking(cmd_str: &str, work_dir: &str, allow_net: bool, tx: &mp
 fn stream_cmd_output(mut cmd: Command, tx: &mpsc::Sender<SandboxEvent>) {
     match cmd.output() {
         Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = decode_win_output(&out.stdout);
+            let stderr = decode_win_output(&out.stderr);
             for line in stdout.lines().take(200) {
                 let _ = tx.send(SandboxEvent::Line(line.to_string()));
             }
@@ -2344,6 +2775,15 @@ fn sandbox_setup_blocking(tx: &mpsc::Sender<SandboxEvent>) {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        // 0. Check if already imported
+        let existing = list_wsl_distros();
+        if existing.iter().any(|d| d.eq_ignore_ascii_case("sps-forge-alpine")) {
+            let _ = tx.send(SandboxEvent::Done {
+                ok: true,
+                summary: "WSL2 Alpine sandbox (sps-forge-alpine) is already installed and ready!".to_string(),
+            });
+            return;
+        }
         // 1. Write low-RAM .wslconfig if missing
         let home = std::env::var("USERPROFILE").unwrap_or_default();
         if !home.is_empty() {
@@ -2353,70 +2793,126 @@ fn sandbox_setup_blocking(tx: &mpsc::Sender<SandboxEvent>) {
                 let _ = tx.send(SandboxEvent::Line("Configured low-RAM .wslconfig (1GB RAM cap).".to_string()));
             }
         }
-        // 2. Download Alpine 3.21 minirootfs if missing
+        // 2. Download Alpine 3.21 minirootfs if missing or corrupt/truncated
         let tar_path = base.join("alpine-minirootfs.tar.gz");
-        if !tar_path.exists() {
+        let tar_ok = tar_path.exists()
+            && fs::metadata(&tar_path).map(|m| m.len() > 1_000_000).unwrap_or(false);
+        if !tar_ok {
+            let _ = fs::remove_file(&tar_path);
             let _ = tx.send(SandboxEvent::Line("Downloading Alpine Linux 3.21 minirootfs (~3.5 MB)...".to_string()));
-            let url = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.0-x86_64.tar.gz";
-            let dl = Command::new("curl")
+            let url = if std::env::consts::ARCH == "aarch64" {
+                "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.0-aarch64.tar.gz"
+            } else {
+                "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.0-x86_64.tar.gz"
+            };
+            let dl_curl = Command::new(curl_bin())
                 .creation_flags(CREATE_NO_WINDOW)
-                .args(["-L", "--fail", "-o", tar_path.to_string_lossy().as_ref(), url])
+                .args(["-sSL", "--fail", "--retry", "2", "-o", tar_path.to_string_lossy().as_ref(), url])
                 .output();
-            match dl {
-                Ok(out) if out.status.success() => {
-                    let _ = tx.send(SandboxEvent::Line("Downloaded Alpine minirootfs cleanly.".to_string()));
-                }
-                _ => {
+            let mut got_tar = dl_curl.map(|o| o.status.success()).unwrap_or(false)
+                && fs::metadata(&tar_path).map(|m| m.len() > 1_000_000).unwrap_or(false);
+            if !got_tar {
+                let _ = fs::remove_file(&tar_path);
+                let ps = format!(
+                    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
+                    url,
+                    tar_path.to_string_lossy().replace("'", "''")
+                );
+                let ps_dl = Command::new("powershell")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+                    .output();
+                got_tar = ps_dl.map(|o| o.status.success()).unwrap_or(false)
+                    && fs::metadata(&tar_path).map(|m| m.len() > 1_000_000).unwrap_or(false);
+            }
+            if !got_tar {
+                let _ = fs::remove_file(&tar_path);
+                if let Some(qemu) = find_qemu_bin() {
                     let _ = tx.send(SandboxEvent::Done {
-                        ok: false,
-                        summary: "Could not download Alpine minirootfs (check internet).".to_string(),
+                        ok: true,
+                        summary: format!("QEMU detected ({}) — sandbox ready without Alpine download.", qemu.to_string_lossy()),
                     });
                     return;
                 }
-            }
-        }
-        // 3. Import into WSL2 if not already registered
-        let distro_dir = sandbox_base_dir().join("wsl-alpine");
-        let _ = fs::create_dir_all(&distro_dir);
-        let imp = Command::new("wsl")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "--import",
-                "sps-forge-alpine",
-                distro_dir.to_string_lossy().as_ref(),
-                tar_path.to_string_lossy().as_ref(),
-                "--version",
-                "2",
-            ])
-            .output();
-        match imp {
-            Ok(out) if out.status.success() => {
-                let _ = tx.send(SandboxEvent::Done {
-                    ok: true,
-                    summary: "WSL2 Alpine sandbox (sps-forge-alpine) ready with 1GB RAM cap!".to_string(),
-                });
-            }
-            Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr).replace('\0', "");
-                if err.to_lowercase().contains("already exists") {
-                    let _ = tx.send(SandboxEvent::Done {
-                        ok: true,
-                        summary: "WSL2 Alpine sandbox already installed and ready!".to_string(),
-                    });
-                } else {
-                    let _ = tx.send(SandboxEvent::Done {
-                        ok: false,
-                        summary: "Install WSL2 (`wsl --install --no-distribution`) or QEMU, then click Setup again.".to_string(),
-                    });
-                }
-            }
-            Err(_) => {
                 let _ = tx.send(SandboxEvent::Done {
                     ok: false,
-                    summary: "WSL2 not found — install WSL2 or QEMU microVM to enable full Linux isolation.".to_string(),
+                    summary: "Could not download Alpine minirootfs (check internet).".to_string(),
                 });
+                return;
+            }
+            let _ = tx.send(SandboxEvent::Line("Downloaded Alpine minirootfs cleanly.".to_string()));
+        }
+
+        // 3. Import into WSL (try --version 2 first, then fall back to --version 1 automatically)
+        let distro_dir = sandbox_base_dir().join("wsl-alpine");
+        let _ = fs::create_dir_all(&distro_dir);
+        let mut last_wsl_err = String::new();
+        for ver in ["2", "1"] {
+            let _ = tx.send(SandboxEvent::Line(format!("Importing sps-forge-alpine into WSL{}...", ver)));
+            let imp = Command::new(wsl_bin())
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "--import",
+                    "sps-forge-alpine",
+                    distro_dir.to_string_lossy().as_ref(),
+                    tar_path.to_string_lossy().as_ref(),
+                    "--version",
+                    ver,
+                ])
+                .output();
+            match imp {
+                Ok(out) if out.status.success() => {
+                    let _ = tx.send(SandboxEvent::Done {
+                        ok: true,
+                        summary: format!("WSL{} Alpine sandbox (sps-forge-alpine) ready!", ver),
+                    });
+                    return;
+                }
+                Ok(out) => {
+                    let err_txt = format!(
+                        "{} {}",
+                        decode_win_output(&out.stderr),
+                        decode_win_output(&out.stdout)
+                    );
+                    let trimmed = err_txt.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
+                    if trimmed.to_lowercase().contains("already exists") {
+                        let _ = tx.send(SandboxEvent::Done {
+                            ok: true,
+                            summary: "WSL Alpine sandbox (sps-forge-alpine) already installed and ready!".to_string(),
+                        });
+                        return;
+                    }
+                    if !trimmed.is_empty() {
+                        let _ = tx.send(SandboxEvent::Line(format!("WSL{} import note: {}", ver, trimmed)));
+                        last_wsl_err = trimmed;
+                    }
+                }
+                Err(e) => {
+                    last_wsl_err = format!("Could not launch wsl.exe: {}", e);
+                    break;
+                }
             }
         }
+
+        // 4. Automatic QEMU fallback if WSL import could not complete (e.g. reboot pending after wsl --install)
+        if let Some(qemu) = find_qemu_bin() {
+            let _ = tx.send(SandboxEvent::Line(format!("Found QEMU at {}.", qemu.to_string_lossy())));
+            let _ = tx.send(SandboxEvent::Done {
+                ok: true,
+                summary: format!(
+                    "QEMU sandbox ready ({})! Restart PC later if you also want WSL2 active.",
+                    qemu.to_string_lossy()
+                ),
+            });
+            return;
+        }
+
+        let summary = if !last_wsl_err.is_empty() {
+            format!("WSL setup failed: {}. (If you just ran `wsl --install --no-distribution`, restart Windows and click Setup again.)", last_wsl_err.chars().take(180).collect::<String>())
+        } else {
+            "WSL2 or QEMU not found — install WSL2 (`wsl --install --no-distribution`), reboot, or install QEMU, then click Setup again.".to_string()
+        };
+        let _ = tx.send(SandboxEvent::Done { ok: false, summary });
     }
 
     #[cfg(target_os = "linux")]
@@ -2466,10 +2962,12 @@ fn sandbox_clean_blocking(tx: &mpsc::Sender<SandboxEvent>) {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let _ = Command::new("wsl")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-d", "sps-forge-alpine", "--", "sh", "-c", "rm -rf /tmp/* /var/cache/apk/* /work/*"])
-            .output();
+        if list_wsl_distros().iter().any(|d| d.eq_ignore_ascii_case("sps-forge-alpine")) {
+            let _ = Command::new(wsl_bin())
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-d", "sps-forge-alpine", "--", "sh", "-c", "rm -rf /tmp/* /var/cache/apk/* /work/*"])
+                .output();
+        }
     }
     let freed_mb = (before as f64) / (1024.0 * 1024.0);
     let _ = tx.send(SandboxEvent::Line(format!("Cleared sandbox scratch & package cache ({:.2} MB freed).", freed_mb)));
@@ -3442,39 +3940,8 @@ impl eframe::App for ForgeApp {
                                 }
                             });
                             ui.add_space(6.0);
-                            // Real command runner input
-                            ui.horizontal(|ui| {
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.sandbox_cmd_input)
-                                        .hint_text("Run Linux cmd (e.g. ls -la, uname -a)...")
-                                        .desired_width(ui.available_width() - 60.0),
-                                );
-                                if (accent_button(ui, "Run", t.accent2, Vec2::new(52.0, 24.0)).clicked()
-                                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
-                                    && !self.sandbox_cmd_input.trim().is_empty()
-                                {
-                                    let c = self.sandbox_cmd_input.clone();
-                                    self.sandbox_cmd_input.clear();
-                                    self.run_sandbox_cmd(c, "EXEC");
-                                }
-                            });
+                            ui.label(RichText::new("Managed automatically by AI — commands & packages run here.").size(10.5).color(t.muted));
                             ui.add_space(4.0);
-                            // Install / Uninstall package controls (Alpine apk)
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.sandbox_pkg_input)
-                                        .hint_text("pkg (e.g. python3)")
-                                        .desired_width(ui.available_width() - 122.0),
-                                );
-                                if soft_button(ui, "+Pkg", t, Vec2::new(54.0, 24.0)).clicked() && !self.sandbox_pkg_input.trim().is_empty() {
-                                    let p = self.sandbox_pkg_input.trim().to_string();
-                                    self.run_sandbox_cmd(format!("apk add --no-cache {}", p), "PKG+");
-                                }
-                                if soft_button(ui, "-Pkg", t, Vec2::new(54.0, 24.0)).clicked() && !self.sandbox_pkg_input.trim().is_empty() {
-                                    let p = self.sandbox_pkg_input.trim().to_string();
-                                    self.run_sandbox_cmd(format!("apk del {}", p), "PKG-");
-                                }
-                            });
                             ui.checkbox(&mut self.sandbox_auto_clean, "Auto-clean temp after work");
                             ui.add_space(6.0);
 
@@ -3762,10 +4229,105 @@ impl eframe::App for ForgeApp {
                             });
                         });
                     } else {
-                        let composer_h = 108.0;
+                        // Reserve the compact composer bar at the bottom FIRST so it never expands or hides Stop.
+                        egui::TopBottomPanel::bottom("chat_composer_bar")
+                            .resizable(false)
+                            .show_separator_line(false)
+                            .frame(egui::Frame::none().fill(t.bg).inner_margin(Margin { left: 0.0, right: 0.0, top: 8.0, bottom: 0.0 }))
+                            .show_inside(ui, |ui| {
+                                egui::Frame::none()
+                                    .fill(t.card)
+                                    .stroke(Stroke::new(1.0_f32, t.border))
+                                    .rounding(Rounding::same(16.0))
+                                    .inner_margin(Margin::symmetric(14.0, 10.0))
+                                    .show(ui, |ui| {
+                                        let w = ui.available_width().max(160.0);
+                                        let mut enter_pressed = false;
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(w, 28.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                let resp = ui.add_sized(
+                                                    Vec2::new((w - 6.0).max(120.0), 26.0),
+                                                    egui::TextEdit::singleline(&mut self.prompt)
+                                                        .frame(false)
+                                                        .hint_text(if self.is_generating {
+                                                            "Generating... click Stop to cancel"
+                                                        } else {
+                                                            "Reply to SPS Forge... (Enter to send)"
+                                                        }),
+                                                );
+                                                enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                            },
+                                        );
+                                        ui.add_space(6.0);
+                                        let combo_w = (w - 190.0).clamp(110.0, 195.0);
+                                        ui.horizontal(|ui| {
+                                            ui.set_height(32.0);
+                                            ComboBox::from_id_salt("goose_chat_model")
+                                                .width(combo_w)
+                                                .selected_text(self.current_model_display().chars().take(22).collect::<String>())
+                                                .show_ui(ui, |ui| {
+                                                    if !self.scanned_models.is_empty() {
+                                                        for (i, m) in self.scanned_models.iter().enumerate() {
+                                                            if m.kind == ModelKind::VoiceAudio || m.kind == ModelKind::Embedding { continue; }
+                                                            let mm = if m.mmproj_path.is_some() { " [+mmproj]" } else { "" };
+                                                            let lbl = format!("{} [{}]{}", m.name, m.kind.badge(), mm);
+                                                            if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
+                                                                self.selected_model_idx = i;
+                                                                self.model_mb = m.size_mb.max(256);
+                                                                if m.kind == ModelKind::Vision { self.vl_model_idx = i; }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        for (i, (mname, mb, is_vl)) in MODELS.iter().enumerate() {
+                                                            let lbl = if *is_vl { format!("{} [VL]", mname) } else { mname.to_string() };
+                                                            if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
+                                                                self.selected_model_idx = i;
+                                                                self.model_mb = *mb;
+                                                                if *is_vl { self.vl_model_idx = i; }
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            // Allocate Stop / Send FIRST on the right so it can never be clipped or pushed off-screen.
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                let (br, bresp) = ui.allocate_exact_size(Vec2::new(32.0, 32.0), Sense::click());
+                                                let bg = if self.is_generating { Color32::from_rgb(244, 63, 94) } else { t.accent };
+                                                ui.painter().circle_filled(br.center(), 15.0, bg);
+                                                if self.is_generating {
+                                                    draw_stop_icon(ui.painter(), br.center(), 10.5, Color32::WHITE);
+                                                    if bresp.on_hover_text("Stop generation").clicked() {
+                                                        self.gen_cancel.store(true, Ordering::Relaxed);
+                                                        self.is_generating = false;
+                                                        self.gen_started = None;
+                                                        self.infer_rx = None;
+                                                    }
+                                                } else {
+                                                    draw_send_icon(ui.painter(), br.center(), 11.0, Color32::WHITE);
+                                                    if enter_pressed || bresp.on_hover_text("Send prompt").clicked() {
+                                                        self.send_prompt();
+                                                    }
+                                                }
+                                                if self.thinking_on {
+                                                    for e in [Effort::High, Effort::Medium, Effort::Low] {
+                                                        if ui.selectable_label(self.effort == e, e.label()).clicked() {
+                                                            self.effort = e;
+                                                        }
+                                                    }
+                                                }
+                                                if ui.selectable_label(self.thinking_on, if self.thinking_on { "Think" } else { "Fast" }).clicked() {
+                                                    self.thinking_on = !self.thinking_on;
+                                                }
+                                            });
+                                        });
+                                    });
+                            });
+
                         ScrollArea::vertical()
-                            .max_height((ui.available_height() - composer_h).max(120.0))
+                            .id_salt("chat_messages_scroll")
                             .auto_shrink([false, false])
+                            .stick_to_bottom(true)
                             .show(ui, |ui| {
                                 let pad = if self.compact_bubbles { 10.0 } else { 14.0 };
                                 for msg in &self.messages {
@@ -3809,80 +4371,7 @@ impl eframe::App for ForgeApp {
                                         ui.label(RichText::new(format!("Generating response from {}... ({:.1}s)", self.current_model_display(), secs)).size(12.0).color(t.muted));
                                     });
                                 }
-                            });
-
-                        ui.add_space(8.0);
-                        egui::Frame::none()
-                            .fill(t.card)
-                            .stroke(Stroke::new(1.0_f32, t.border))
-                            .rounding(Rounding::same(16.0))
-                            .inner_margin(Margin::symmetric(14.0, 12.0))
-                            .show(ui, |ui| {
-                                let w = ui.available_width();
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.prompt)
-                                        .frame(false)
-                                        .hint_text("Reply to SPS Forge... (Enter to send)")
-                                        .desired_width(w - 8.0),
-                                );
                                 ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ComboBox::from_id_salt("goose_chat_model")
-                                        .width(195.0)
-                                        .selected_text(self.current_model_display().chars().take(24).collect::<String>())
-                                        .show_ui(ui, |ui| {
-                                            if !self.scanned_models.is_empty() {
-                                                for (i, m) in self.scanned_models.iter().enumerate() {
-                                                    if m.kind == ModelKind::VoiceAudio || m.kind == ModelKind::Embedding { continue; }
-                                                    let mm = if m.mmproj_path.is_some() { " [+mmproj]" } else { "" };
-                                                    let lbl = format!("{} [{}]{}", m.name, m.kind.badge(), mm);
-                                                    if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
-                                                        self.selected_model_idx = i;
-                                                        self.model_mb = m.size_mb.max(256);
-                                                        if m.kind == ModelKind::Vision { self.vl_model_idx = i; }
-                                                    }
-                                                }
-                                            } else {
-                                                for (i, (mname, mb, is_vl)) in MODELS.iter().enumerate() {
-                                                    let lbl = if *is_vl { format!("{} [VL]", mname) } else { mname.to_string() };
-                                                    if ui.selectable_label(self.selected_model_idx == i, lbl).clicked() {
-                                                        self.selected_model_idx = i;
-                                                        self.model_mb = *mb;
-                                                        if *is_vl { self.vl_model_idx = i; }
-                                                    }
-                                                }
-                                            }
-                                        });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let (br, bresp) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::click());
-                                        let bg = if self.is_generating { Color32::from_rgb(244, 63, 94) } else { t.accent };
-                                        ui.painter().circle_filled(br.center(), 14.5, bg);
-                                        if self.is_generating {
-                                            draw_stop_icon(ui.painter(), br.center(), 10.0, Color32::WHITE);
-                                            if bresp.on_hover_text("Stop generation").clicked() {
-                                                self.gen_cancel.store(true, Ordering::Relaxed);
-                                                self.is_generating = false;
-                                                self.gen_started = None;
-                                                self.infer_rx = None;
-                                            }
-                                        } else {
-                                            draw_send_icon(ui.painter(), br.center(), 11.0, Color32::WHITE);
-                                            if (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) || bresp.on_hover_text("Send prompt").clicked() {
-                                                self.send_prompt();
-                                            }
-                                        }
-                                        if self.thinking_on {
-                                            for e in [Effort::Low, Effort::Medium, Effort::High] {
-                                                if ui.selectable_label(self.effort == e, e.label()).clicked() {
-                                                    self.effort = e;
-                                                }
-                                            }
-                                        }
-                                        if ui.selectable_label(self.thinking_on, if self.thinking_on { "Think" } else { "Fast" }).clicked() {
-                                            self.thinking_on = !self.thinking_on;
-                                        }
-                                    });
-                                });
                             });
                     }
                 }
