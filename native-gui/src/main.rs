@@ -2732,7 +2732,7 @@ fn sandbox_exec_blocking(cmd_str: &str, work_dir: &str, allow_net: bool, tx: &mp
     {
         let net_rule = if allow_net { "(allow network*)" } else { "(deny network*)" };
         let profile = format!(
-            "(version 1) (allow default) {} (deny file-write*) (allow file-write* (subpath "{}") (subpath "/tmp"))",
+            "(version 1) (allow default) {} (deny file-write*) (allow file-write* (subpath \"{}\") (subpath \"/tmp\"))",
             net_rule,
             target_dir.to_string_lossy()
         );
