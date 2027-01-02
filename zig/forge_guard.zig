@@ -11,35 +11,72 @@ export fn forge_is_destructive_cmd(ptr: [*]const u8, len: usize) callconv(.c) c_
     const raw = ptr[0..len];
 
     var buf: [4096]u8 = undefined;
-    const n = @min(raw.len, buf.len);
+    // Fail SAFE, not silent: a command longer than our scan buffer must never be
+    // truncated-then-approved, since a blocked pattern could sit past the cut point.
+    // Treat anything oversized as destructive/blocked rather than risk a bypass.
+    if (raw.len > buf.len) return 1;
+    const n = raw.len;
+
+    // Normalize case and collapse runs of whitespace to a single space, so spacing
+    // tricks like "rm    -rf   /" or tabs can't slip past single-space patterns.
+    var out_i: usize = 0;
+    var last_was_space = false;
     for (0..n) |i| {
-        buf[i] = std.ascii.toLower(raw[i]);
+        const c = std.ascii.toLower(raw[i]);
+        const is_space = (c == ' ' or c == '\t' or c == '\n' or c == '\r');
+        if (is_space) {
+            if (!last_was_space and out_i > 0) {
+                buf[out_i] = ' ';
+                out_i += 1;
+            }
+            last_was_space = true;
+        } else {
+            buf[out_i] = c;
+            out_i += 1;
+            last_was_space = false;
+        }
     }
-    const s = buf[0..n];
+    const s = buf[0..out_i];
 
     const blocked_patterns = [_][]const u8{
         "rm -rf /",
         "rm -rf ~",
         "rm -rf *",
+        "rm -rf .",
+        "rm -fr /",
+        "rm -fr ~",
+        "rm -fr *",
+        "rm -r -f /",
+        "rm -r -f ~",
+        "rm --recursive --force",
         "del /s /q",
         "rmdir /s /q",
         "remove-item -recurse -force",
         "format c:",
         "mkfs.",
         "dd if=",
+        "wipefs",
+        "shred -",
         "shutdown ",
         "reboot",
         "reg delete",
         "chmod -r 777 /",
+        "chmod 000 /",
         ":(){ :|:& };:",
+        ":(){:|:&};:",
         "sudo ",
+        "sudo;",
         "doas ",
+        "doas;",
         "pkexec ",
+        "pkexec;",
         "net user ",
         "diskpart",
         "bcdedit",
         "vssadmin delete",
         "cipher /w:",
+        "> /dev/sda",
+        "of=/dev/sd",
     };
 
     for (blocked_patterns) |pat| {
@@ -82,6 +119,21 @@ test "destructive command detection" {
     try std.testing.expectEqual(@as(c_int, 1), forge_is_destructive_cmd(bad.ptr, bad.len));
     const good = "ls -la src/";
     try std.testing.expectEqual(@as(c_int, 0), forge_is_destructive_cmd(good.ptr, good.len));
+}
+
+test "destructive command detection resists spacing tricks" {
+    const spaced = "rm     -rf    /";
+    try std.testing.expectEqual(@as(c_int, 1), forge_is_destructive_cmd(spaced.ptr, spaced.len));
+    const reversed_flags = "rm -fr ~";
+    try std.testing.expectEqual(@as(c_int, 1), forge_is_destructive_cmd(reversed_flags.ptr, reversed_flags.len));
+}
+
+test "oversized command is blocked instead of silently truncated" {
+    // A command longer than the internal scan buffer must fail safe (blocked),
+    // never be silently cut and approved.
+    var huge: [5000]u8 = undefined;
+    for (0..huge.len) |i| huge[i] = 'a';
+    try std.testing.expectEqual(@as(c_int, 1), forge_is_destructive_cmd(&huge, huge.len));
 }
 
 test "path traversal guard" {

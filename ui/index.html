@@ -3,446 +3,463 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>SPS Forge v1.4 — Local AI Studio &amp; Agent</title>
+  <title>SPS Forge v3.2 — Sandboxed Local AI Studio</title>
   <link rel="stylesheet" href="assets/style.css">
 </head>
-<body data-theme="dark">
-  <!-- Ultrarealistic Ambient Backdrop & Custom Glowing Cursor -->
-  <div class="ambient-bg" aria-hidden="true"></div>
-  <div id="fc-ring" class="fc-ring" aria-hidden="true"></div>
-  <div id="fc-dot" class="fc-dot" aria-hidden="true"></div>
-  <!-- Side slide-in notification stack (OOM watchdog, updates, sandbox, background alerts) -->
+<body data-theme="light">
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <!-- 0. DO LIVE FLOATING PILL (whole main window disappears when Do Live is active) -->
-  <div id="do-live-overlay" class="do-live-overlay hidden" role="dialog" aria-label="Do Live Voice and Task Bar">
-    <div class="do-live-pill">
-      <div class="dl-head">
-        <span class="status-ring busy"></span>
-        <span class="dl-title">Do Live</span>
-        <span id="dl-state" class="pill dl-pill">Idle</span>
-        <select id="dl-mode-switch" class="dl-mode-select" title="Switch mode (stops Do Live immediately)">
-          <option value="do_live" selected>Do Live</option>
-          <option value="chat">Chat (stop &amp; restore)</option>
-          <option value="agent">Agent (stop &amp; restore)</option>
-          <option value="think">Think (stop &amp; restore)</option>
-          <option value="special">Special (stop &amp; restore)</option>
-          <option value="voice">Voice (stop &amp; restore)</option>
-        </select>
-      </div>
-      <div class="dl-row">
-        <button id="dl-mic-btn" class="icon-btn dl-mic" title="Direct Speech-to-Text">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5"/></svg>
-        </button>
-        <input id="dl-task-in" class="dl-input" placeholder="Speak or write custom task for VL model (e.g. open app, right-click file, click Save)...">
-        <button id="dl-run-btn" class="btn pri">Run</button>
-        <button id="dl-stop-btn" class="btn danger hidden">Stop</button>
-      </div>
-      <div class="dl-foot">
-        <span id="dl-action-log">Ready · Actions: left/right/double click, scroll, type, hotkey · Press Esc to stop</span>
-        <button id="dl-restore-btn" class="btn ghost dl-mini">Show Window</button>
-      </div>
-    </div>
+  <!-- Compact Floating Do Live Pill (when minimized) -->
+  <div id="do-live-pill" class="do-live-pill-float hidden" role="dialog" aria-label="Do Live floating bar">
+    <span class="pill acc">● Do Live</span>
+    <span id="dl-pill-status" class="mut">Idle</span>
+    <button class="btn sm" id="btn-dl-pill-expand">Open stage</button>
+    <button class="btn sm danger" id="btn-dl-pill-stop">Stop</button>
   </div>
 
-  <!-- 1. MULTI-PROFILE PICKER SCREEN -->
-  <section id="view-profiles" class="full-stage">
-    <div class="stage-card">
-      <div class="brand-row">
-        <img src="assets/logo.svg" alt="SPS Forge" class="logo-md">
-        <div>
-          <h1>SPS FORGE</h1>
-          <p class="mut">Zig · Rust · C++ Hardened Local AI Studio</p>
+  <div class="app-shell" id="app-shell">
+    <!-- LEFT SIDEBAR (Claude style warm parchment) -->
+    <aside class="sidebar-left" id="sidebar-left">
+      <div class="side-top">
+        <div class="brand">
+          <img src="assets/logo.svg" alt="SPS Forge logo">
+          <span>SPS Forge</span>
         </div>
+        <button class="btn ghost sm" id="btn-theme-toggle" title="Toggle warm off-white / dark theme">◐</button>
       </div>
-      <h2>Choose a profile</h2>
-      <p class="sub">Each profile keeps its own chats, skills, extensions, and model settings isolated.</p>
-      <div id="profile-grid" class="profile-grid"></div>
-      <div class="row-actions">
-        <input id="new-prof-name" placeholder="New profile name (e.g. Work, Music, Coding)">
-        <button id="btn-add-prof" class="btn pri">Create Profile</button>
-      </div>
-      <div class="stage-foot">
-        <span id="sys-badge" class="pill">Checking system RAM &amp; sandbox...</span>
-        <button id="btn-theme-1" class="btn ghost">Toggle Theme</button>
-      </div>
-    </div>
-  </section>
 
-  <!-- 2. MODE PICKER CARD (shown right after choosing a profile) -->
-  <section id="view-modes" class="full-stage hidden">
-    <div class="stage-card wide">
-      <div class="brand-row between">
-        <div class="brand-row">
-          <img src="assets/logo.svg" alt="SPS Forge" class="logo-sm">
-          <div>
-            <h2>Welcome, <span id="mp-prof-name">Default</span></h2>
-            <p class="mut">Select a mode to launch your workspace (you can hover the mode zone anytime to switch).</p>
+      <button class="btn new-chat-btn" id="btn-new-chat">＋ New chat</button>
+
+      <nav class="side-nav" aria-label="Workspace navigation">
+        <button class="nav-item active" data-view="chat"><span class="ico">✦</span> Chat &amp; Agent</button>
+        <button class="nav-item" data-view="dolive"><span class="ico">◎</span> Do Live (Skydive)</button>
+        <button class="nav-item" data-view="voice"><span class="ico">♪</span> Voice &amp; Lyrics</button>
+        <button class="nav-item" data-view="tools"><span class="ico">⌘</span> Sandbox Tools</button>
+        <button class="nav-item" data-view="skills"><span class="ico">◈</span> Skills &amp; Rules</button>
+        <button class="nav-item" data-view="settings"><span class="ico">⚙</span> Settings &amp; RAM</button>
+      </nav>
+
+      <div class="side-section-label">Recent chats</div>
+      <div class="history-list" id="history-list"></div>
+
+      <div class="side-foot">
+        <div class="profile-chip">
+          <div class="avatar" id="prof-avatar">S</div>
+          <div style="min-width:0;">
+            <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" id="prof-name">Default Profile</div>
+            <div class="mut" style="font-size:11px;" id="ram-mini">16 GB CPU ready</div>
           </div>
         </div>
-        <button id="btn-open-another-prof" class="btn">+ Open Another Profile</button>
-      </div>
-      <div id="mode-grid" class="mode-grid"></div>
-    </div>
-  </section>
-
-  <!-- 3. MAIN WORKSPACE -->
-  <div id="app" class="app hidden">
-    <!-- Left Rail -->
-    <aside class="rail">
-      <div class="rail-brand">
-        <img src="assets/logo.svg" alt="SPS Forge" class="logo-xs">
-        <span class="wordmark">SPS FORGE</span>
-      </div>
-      <button id="btn-new-chat" class="btn pri full">+ New Session</button>
-      <nav class="rail-nav">
-        <button class="nav-item on" data-panel="chat">Workspace</button>
-        <button class="nav-item" data-panel="sandbox">Linux Sandbox</button>
-        <button class="nav-item" data-panel="tools">Tools</button>
-        <button class="nav-item" data-panel="extensions">What AI Can Do</button>
-        <button class="nav-item" data-panel="skills">Skills</button>
-        <button class="nav-item" data-panel="history">Chat History</button>
-        <button class="nav-item" data-panel="voice">Voice &amp; Lyrics</button>
-        <button class="nav-item" data-panel="themes">Theme Store</button>
-        <button class="nav-item" data-panel="shortcuts">Shortcuts</button>
-        <button class="nav-item" data-panel="settings">Settings &amp; Engines</button>
-      </nav>
-      <div class="rail-bottom">
-        <div class="perm-box">
-          <label for="perm-select">AI Permission Level</label>
-          <select id="perm-select">
-            <option value="manual">Manual (ask before every action)</option>
-            <option value="safe_auto">Safe Auto (safe reads auto)</option>
-            <option value="full_auto">Full Auto (no host deletes)</option>
-          </select>
-        </div>
-        <div class="ram-meter">
-          <div class="ram-head"><span>RAM Watchdog</span><span id="ram-txt">-- / -- GB</span></div>
-          <div class="bar"><i id="ram-bar"></i></div>
-        </div>
-        <button id="btn-switch-prof" class="btn ghost full">Switch / New Profile Window</button>
+        <button class="btn ghost sm" id="btn-spawn-profile" title="Open another profile window">⧉</button>
       </div>
     </aside>
 
-    <!-- Main Content Stage -->
-    <main class="main">
-      <!-- Top Bar with Hover-Reveal Mode Switcher -->
+    <!-- MAIN CENTER COLUMN -->
+    <main class="main-col">
       <header class="topbar">
-        <div class="hover-mode-zone" id="hover-mode-zone" tabindex="0">
-          <span class="status-ring" id="status-ring"></span>
-          <span id="cur-mode-label">Chat</span>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
-          <div class="hover-mode-drop" id="hover-mode-drop"></div>
+        <div class="topbar-l">
+          <button class="btn ghost sm" id="btn-toggle-left" title="Toggle sidebar">☰</button>
+          <span style="font-weight:600;font-size:13.5px;" id="topbar-title">Chat &amp; Agent</span>
+          <span class="pill ok" id="sb-jail-pill" title="AI can only access files inside its isolated sandbox">Sandbox Jailed</span>
+          <span class="pill" id="sb-net-pill">Internet: OFF</span>
         </div>
-        <div class="top-right">
-          <span id="sb-net-pill" class="pill net-off">Internet: OFF</span>
-          <button id="btn-toggle-sb-sidebar" class="btn ghost" title="Toggle live sandbox sidebar">Sandbox Log</button>
-          <span id="engine-pill" class="pill">llama.cpp</span>
-          <button id="btn-bg-notify" class="btn ghost" title="Test Windows/OS background notification">Notify</button>
-          <button id="btn-theme-2" class="btn ghost">Theme</button>
+        <div class="topbar-r">
+          <span class="mut mono" style="font-size:11.5px;" id="sys-badge">v3.2 · Sandbox ready</span>
+          <button class="btn sm" id="btn-toggle-right" title="Toggle sandbox panel">Sandbox panel</button>
         </div>
       </header>
 
-      <!-- Panel: Chat / Workspace (with Special Welcome Screen) -->
-      <section class="panel on" id="panel-chat">
-        <div id="welcome" class="welcome">
-          <img src="assets/logo.svg" alt="SPS Forge" class="logo-xl pulse-glow">
-          <h1 class="hero-title">SPS FORGE</h1>
-          <p class="hero-sub">Ultra-fast private AI engineering, hardened Linux sandbox, Do Live VL control, Goose-style extensions, and Voice/Lyrics studio.</p>
-          <div class="hero-chips">
-            <button class="chip" data-prompt="Run ls -la in the sandbox and summarize the workspace">Run sandbox check</button>
-            <button class="chip" data-prompt="Create a clean Python hello.py download card">Create a file</button>
-            <button class="chip" data-prompt="Write a 120 BPM English, Hindi, and Bengali upbeat romantic chorus">Write multilingual lyrics</button>
-            <button class="chip" data-prompt="Audit a command for security before running">Security audit</button>
-          </div>
-        </div>
-        <div id="chat-stream" class="chat-stream hidden"></div>
-
-        <!-- Unified Morphing Command Dock -->
-        <div class="dock-wrap">
-          <div id="att-list" class="att-list"></div>
-          <div class="dock">
-            <label class="icon-btn" title="Upload file (AI never touches your files unless uploaded)">
-              <input type="file" id="file-in" multiple hidden>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
-            </label>
-            <textarea id="prompt-in" rows="1" placeholder="Ask SPS Forge, give a task for the AI to run in the Linux sandbox, or create a file..."></textarea>
-            <button id="btn-send" class="btn pri">Send</button>
-          </div>
-          <div class="dock-controls">
-            <button id="btn-think-toggle" class="think-btn on" title="Toggle AI Thinking ON/OFF (Ctrl+T)">
-              <span class="t-dot"></span><span id="think-toggle-lbl">Thinking: ON</span>
-            </button>
-            <div class="effort-seg" role="group" aria-label="Reasoning effort">
-              <button class="eff-btn" data-eff="low">Low</button>
-              <button class="eff-btn on" data-eff="medium">Medium</button>
-              <button class="eff-btn" data-eff="high">High</button>
-            </div>
-            <span id="think-budget-lbl" class="mut">Budget: 2048 tok</span>
-          </div>
-          <div class="dock-meta">
-            <span>Zero auto-touch file policy · Users cannot run raw shell commands manually.</span>
-            <span id="dock-mode-hint">Mode: Chat</span>
-          </div>
-        </div>
-      </section>
-
-      <!-- Panel: Hardened Linux Sandbox (AI-Only Execution, Zero Manual Shell) -->
-      <section class="panel" id="panel-sandbox">
-        <div class="p-head">
-          <h2>Hardened Linux Sandbox</h2>
-          <p class="mut">Backend: <b id="sb-backend">detecting...</b> · Alpine Base: <b id="sb-alpine">checking...</b> · Direct manual shell execution is disabled for security; only the AI executes under your chosen permission level.</p>
-        </div>
-        <div class="card row-between wrap">
-          <div>
-            <b>Sandbox Security Controls</b>
-            <div class="mut">Internet starts OFF (air-gapped). Destructive &amp; privileged commands are hard-blocked for both AI and users.</div>
-          </div>
-          <div class="row-tight wrap">
-            <button id="btn-sb-net-toggle" class="btn">Internet: OFF</button>
-            <button id="btn-sb-clear" class="btn">Clear Sandbox</button>
-            <button id="btn-sb-repair" class="btn pri">1-Click Repair</button>
-          </div>
-        </div>
-        <div class="card">
-          <h3>Real-Time AI Execution Log (Read-Only)</h3>
-          <div id="sb-log" class="sb-log"></div>
-        </div>
-      </section>
-
-
-      <!-- Panel: Built-in Offline Tools (Zero Host File Touch) -->
-      <section class="panel" id="panel-tools">
-        <div class="p-head">
-          <h2>Built-In Tools (Offline &amp; Private)</h2>
-          <p class="mut">Instant local utilities running strictly in memory with zero network or host file access.</p>
-        </div>
-        <div class="grid-2">
-          <div class="card">
-            <h3>SHA-256 Hash Generator</h3>
-            <input id="tl-hash-in" placeholder="Text to hash...">
-            <div class="row-actions"><button id="btn-tl-hash" class="btn pri">Hash</button></div>
-            <div id="tl-hash-out" class="step-card">Waiting for input...</div>
-          </div>
-          <div class="card">
-            <h3>JSON Formatter &amp; Validator</h3>
-            <textarea id="tl-json-in" rows="2" placeholder='{"hello":"forge"}'></textarea>
-            <div class="row-actions"><button id="btn-tl-json" class="btn pri">Format &amp; Check</button></div>
-            <div id="tl-json-out" class="step-card">Waiting for input...</div>
-          </div>
-          <div class="card">
-            <h3>Base64 Encode / Decode</h3>
-            <input id="tl-b64-in" placeholder="Text or Base64 string...">
-            <div class="row-actions"><button id="btn-tl-b64e" class="btn pri">Encode</button><button id="btn-tl-b64d" class="btn">Decode</button></div>
-            <div id="tl-b64-out" class="step-card">Waiting for input...</div>
-          </div>
-          <div class="card">
-            <h3>UUID v4 &amp; Secure Password (CSPRNG)</h3>
-            <div class="row-actions"><button id="btn-tl-uuid" class="btn pri">New UUIDs (x3)</button><button id="btn-tl-pw" class="btn">24-Char Secret</button></div>
-            <div id="tl-id-out" class="step-card">Click a button to generate...</div>
-          </div>
-          <div class="card">
-            <h3>Word &amp; Approx. Token Counter</h3>
-            <textarea id="tl-cnt-in" rows="2" placeholder="Paste prompt text..."></textarea>
-            <div id="tl-cnt-out" class="step-card">0 chars · 0 words · ~0 tokens</div>
-          </div>
-          <div class="card">
-            <h3>Safe Calculator &amp; RAM Converter</h3>
-            <input id="tl-calc-in" placeholder="e.g. (4400 + 737 + 512) / 1024">
-            <div class="row-actions"><button id="btn-tl-calc" class="btn pri">Calculate</button></div>
-            <div id="tl-calc-out" class="step-card">Result will appear here...</div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Panel: What AI Can Do (Goose-style Extension System + More) -->
-      <section class="panel" id="panel-extensions">
-        <div class="p-head">
-          <h2>What AI Can Do (Extensions)</h2>
-          <p class="mut">Toggle modular extensions on or off so 16 GB RAM PCs stay fast and light.</p>
-        </div>
-        <div id="ext-grid" class="grid-2"></div>
-        <div class="card">
-          <h3>Add Custom MCP / Tool Extension</h3>
-          <div class="row-actions">
-            <input id="ext-name" placeholder="Extension name">
-            <input id="ext-desc" placeholder="What it can do">
-            <button id="btn-ext-add" class="btn pri">Add</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- Panel: Skills -->
-      <section class="panel" id="panel-skills">
-        <div class="p-head">
-          <h2>SPS Forge Skills</h2>
-          <p class="mut">Reusable instruction packs loaded on demand by the AI.</p>
-        </div>
-        <div id="skills-grid" class="grid-2"></div>
-        <div class="card">
-          <h3>Create Skill</h3>
-          <div class="row-actions">
-            <input id="sk-name" placeholder="Skill name">
-            <input id="sk-desc" placeholder="Short description">
-          </div>
-          <textarea id="sk-body" rows="3" placeholder="Skill instructions (markdown)..."></textarea>
-          <button id="btn-sk-add" class="btn pri">Save Skill</button>
-        </div>
-      </section>
-
-      <!-- Panel: Chat History -->
-      <section class="panel" id="panel-history">
-        <div class="p-head row-between">
-          <div>
-            <h2>Chat History</h2>
-            <p class="mut">Search, pin, export Markdown, or delete conversations for this profile.</p>
-          </div>
-          <button id="btn-hist-clear" class="btn danger">Delete All</button>
-        </div>
-        <input id="hist-q" placeholder="Search history...">
-        <div id="hist-list" class="hist-list"></div>
-      </section>
-
-      <!-- Panel: Voice & Lyrics Studio -->
-      <section class="panel" id="panel-voice">
-        <div class="p-head">
-          <h2>Voice Commands &amp; Lyrics Mode</h2>
-          <p class="mut">Powered by optional <b>audio.cpp</b> / <b>whisper.cpp</b> engines. Keep unloaded when coding to save RAM.</p>
-        </div>
-        <div class="card">
-          <div class="row-actions">
-            <button id="btn-voice-rec" class="btn pri">Start Voice Command</button>
-            <span id="voice-status" class="mut">Ready</span>
-          </div>
-          <textarea id="lyrics-in" rows="5" placeholder="Speak or write a command or song lyrics idea (English / Hindi / Bengali Romanized)..."></textarea>
-          <div class="row-actions">
-            <button id="btn-lyrics-format" class="btn">Format Song Structure</button>
-            <button id="btn-lyrics-send" class="btn pri">Send to audio.cpp / AI</button>
-          </div>
-        </div>
-      </section>
-
-
-      <!-- Panel: Interface Theme Store (10 Instant Themes) -->
-      <section class="panel" id="panel-themes">
-        <div class="p-head row-between wrap">
-          <div>
-            <h2>Interface Theme Store</h2>
-            <p class="mut">Choose from 10 full-interface themes. Changes apply instantly and save to your active profile.</p>
-          </div>
-          <span id="active-theme-badge" class="pill">Active: Forge Ember</span>
-        </div>
-        <div id="theme-grid" class="theme-grid"></div>
-      </section>
-
-      <!-- Panel: Keyboard Shortcuts -->
-      <section class="panel" id="panel-shortcuts">
-        <div class="p-head">
-          <h2>Keyboard Shortcuts</h2>
-          <p class="mut">Real working shortcuts across Windows/Linux (<code>Ctrl</code>) and macOS (<code>Cmd</code>).</p>
-        </div>
-        <div class="card">
-          <div id="shortcut-list" class="shortcut-list"></div>
-        </div>
-      </section>
-
-      <!-- Panel: Settings & Engine Manager -->
-      <section class="panel" id="panel-settings">
-        <div class="p-head">
-          <h2>Settings, Engines &amp; OOM Watchdog</h2>
-          <p class="mut">Configure llama.cpp, audio.cpp, Ollama, custom OpenAI-compatible servers, and automatic RAM protection.</p>
-        </div>
-        <div class="grid-2">
-          <div class="card">
-            <h3>AI Engines</h3>
-            <div class="eng-row"><span><b>llama.cpp</b> (LLM &amp; Vision)</span><div class="row-tight"><button class="btn" id="btn-inst-llama">Install</button><button class="btn" id="btn-upd-llama">Update</button></div></div>
-            <div class="eng-row"><span><b>audio.cpp</b> (Voice / Music / ACE-Step)</span><div class="row-tight"><button class="btn" id="btn-inst-audio">Install</button><button class="btn" id="btn-upd-audio">Update</button></div></div>
-            <label>Active Backend</label>
-            <select id="set-backend">
-              <option value="llama.cpp">llama.cpp (local GGUF)</option>
-              <option value="audio.cpp">audio.cpp (local voice/music)</option>
-              <option value="ollama">Ollama (http://127.0.0.1:11434)</option>
-              <option value="custom">Custom OpenAI-compatible server</option>
-            </select>
-            <label>Server URL</label>
-            <input id="set-url" placeholder="http://127.0.0.1:8080/v1">
-            <label>Models Folder Path</label>
-            <input id="set-models-dir" placeholder="e.g. D:\AI_Models or ~/.sps-forge/models">
-          </div>
-          <div class="card">
-            <h3>Auto vs Custom &amp; OOM Watchdog</h3>
-            <label>Tuning Profile</label>
-            <select id="set-tune">
-              <option value="auto">Fully Auto (recommended for 16 GB RAM)</option>
-              <option value="custom">Custom (manual model &amp; context)</option>
-            </select>
-            <label>Model Size Estimate (MB)</label>
-            <input id="set-model-mb" type="number" value="4400" min="256" max="65536">
-            <label>Context Size (tokens)</label>
-            <input id="set-ctx" type="number" value="4096" min="512" max="131072">
-            <label class="chk"><input type="checkbox" id="set-watchdog" checked> Enable OOM Watchdog (auto-stop before crash)</label>
-            <label class="chk"><input type="checkbox" id="set-bg-notify" checked> Send OS/Windows notification when running in background</label>
-            <div class="row-actions">
-              <button id="btn-test-oom" class="btn">Run Watchdog Check</button>
-              <button id="btn-save-set" class="btn pri">Save Settings</button>
+      <div class="panel-body">
+        <!-- VIEW 1: CHAT & AGENT -->
+        <section class="view active" id="view-chat">
+          <div class="chat-scroll" id="chat-scroll">
+            <div class="chat-inner" id="chat-inner">
+              <div class="claude-welcome" id="chat-welcome">
+                <div class="claude-spark">✦</div>
+                <h1>How can I help inside your sandbox?</h1>
+                <p>Warm, quiet workspace. AI works strictly inside its isolated sandbox — run commands, grep, edit files, run tests, build 1 GB+ ZIP64 archives, or generate songs &amp; lyrics on CPU.</p>
+                <div class="starter-grid">
+                  <button class="starter-card" data-prompt="Run a sandbox check and list files inside the sandbox">
+                    <strong>Check sandbox &amp; files</strong>
+                    <span>Verify isolation and list workspace</span>
+                  </button>
+                  <button class="starter-card" data-prompt="grep TODO in sandbox files">
+                    <strong>Grep across sandbox</strong>
+                    <span>Search code cleanly by line number</span>
+                  </button>
+                  <button class="starter-card" data-prompt="Write an emotional Bengali rain song at night, slow acoustic">
+                    <strong>Create song &amp; lyrics</strong>
+                    <span>Auto-language lyrics on 16 GB CPU</span>
+                  </button>
+                  <button class="starter-card" data-prompt="Create a ZIP64 archive of the sandbox folder as backup.zip">
+                    <strong>Build big ZIP64 archive</strong>
+                    <span>Stream 1 GB+ files with low RAM</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
-        </div>
-        <div class="card">
-          <h3>Appearance &amp; Tight Security</h3>
-          <div class="grid-2">
-            <div>
-              <label>Accent Color</label>
-              <select id="set-accent">
-                <option value="#ff6b35">Forge Orange (default)</option>
-                <option value="#3b82f6">Arctic Blue</option>
-                <option value="#10b981">Emerald Green</option>
-                <option value="#8b5cf6">Electric Violet</option>
-              </select>
-              <label class="chk"><input type="checkbox" id="set-cursor-glow" checked> Enable animated glowing cursor</label>
+
+          <div class="composer-wrap">
+            <div class="composer">
+              <textarea id="chat-input" placeholder="Message SPS Forge, ask to edit/grep files, run sandbox commands, or generate lyrics..." rows="2"></textarea>
+              <div class="composer-bar">
+                <div class="composer-tools">
+                  <select id="mode-select" title="Workspace mode">
+                    <option value="chat">Chat</option>
+                    <option value="agent" selected>Agent (Sandbox)</option>
+                    <option value="think">Think</option>
+                    <option value="special">Special (PRO)</option>
+                    <option value="dolive">Do Live</option>
+                    <option value="voice">Voice &amp; Lyrics</option>
+                  </select>
+                  <select id="perm-select" title="Sandbox permission mode">
+                    <option value="manual">Ask before run</option>
+                    <option value="safe" selected>Safe Auto</option>
+                    <option value="full">Full Auto (Sandbox)</option>
+                  </select>
+                  <button class="btn ghost sm" id="btn-composer-net">Net: OFF</button>
+                </div>
+                <button class="send-btn" id="btn-send" title="Send (Enter)">↑</button>
+              </div>
             </div>
-            <div>
-              <label class="chk"><input type="checkbox" id="set-strict-dolive" checked> Require Stop/Esc safety guard in Do Live</label>
-              <div class="mut" style="margin-top:8px">CSP headers, loopback-only host, X-Frame-Options DENY, and AI-only sandbox gating are permanently enforced.</div>
+            <div class="composer-foot">SPS Forge works strictly inside its isolated sandbox. Resetting the sandbox never touches your OS files.</div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: ADVANCED DO LIVE (SKYDIVE-STYLE WITH REAL ANIMATED CURSOR) -->
+        <section class="view" id="view-dolive">
+          <div class="studio-pad">
+            <div class="studio-head">
+              <div>
+                <h2>Do Live — Skydive Stage</h2>
+                <div class="mut">Watch every move with a real animated cursor: smooth glides, left-click ripples, right-click context menus, double-click, drag, scroll, and typing — live on the real mock screen, not just a scripted replay.</div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <span class="pill" id="dl-live-pill"><span class="live-dot"></span> Idle</span>
+                <select id="dl-speed" style="width:auto;height:34px;">
+                  <option value="1">1× speed</option>
+                  <option value="0.6">Slow (0.6×)</option>
+                  <option value="1.8">Fast (1.8×)</option>
+                </select>
+                <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;" title="Move the cursor live wherever you actually click or right-click on the stage below">
+                  <input type="checkbox" id="chk-dl-follow" style="width:auto;" checked /> Follow real clicks
+                </label>
+                <button class="btn" id="btn-dl-float">Float pill</button>
+                <button class="btn pri" id="btn-dl-demo">▶ Run Skydive Demo</button>
+                <button class="btn danger" id="btn-dl-stop">■ Stop</button>
+              </div>
+            </div>
+
+            <div class="card" style="padding:14px;">
+              <div class="dolive-stage" id="dl-stage">
+                <div class="dl-window">
+                  <div class="dl-win-bar"><i></i><i></i><i></i><span style="margin-left:6px;">Sandbox Workspace — Live Preview</span></div>
+                  <div class="dl-win-body">
+                    <div class="dl-side-mock">
+                      <button class="dl-target" id="dl-t-files" data-label="Open Files">📁 Sandbox Files</button>
+                      <button class="dl-target" id="dl-t-grep" data-label="Run Grep">🔍 Grep Search</button>
+                      <button class="dl-target" id="dl-t-edit" data-label="Edit File">✎ Edit app.py</button>
+                      <button class="dl-target" id="dl-t-test" data-label="Run Tests">✓ Run Tests</button>
+                    </div>
+                    <div class="dl-doc-mock">
+                      <div style="display:flex;justify-content:space-between;align-items:center;">
+                        <strong style="font-size:13px;" id="dl-doc-title">notes.md (inside sandbox)</strong>
+                        <span class="pill" id="dl-cursor-coords">x: 60, y: 60</span>
+                      </div>
+                      <div class="dl-editor-box" id="dl-editor">Ready for live actions. Right-click, left-click, double-click, or run the Skydive demo.</div>
+                      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                        <button class="btn sm" id="btn-dl-left">Left click</button>
+                        <button class="btn sm" id="btn-dl-right">Right click</button>
+                        <button class="btn sm" id="btn-dl-double">Double click</button>
+                        <button class="btn sm" id="btn-dl-scroll">Scroll</button>
+                        <button class="btn sm" id="btn-dl-type">Type text</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Real Animated SVG Pointer -->
+                <div class="sim-cursor" id="sim-cursor" aria-hidden="true">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                    <path d="M4.5 3.5L19.5 11.2L12.6 13.1L10.4 20.1L4.5 3.5Z" fill="#1F1E1D" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="round"/>
+                  </svg>
+                  <span class="sim-cursor-label" id="sim-cursor-label">SPS AI</span>
+                </div>
+              </div>
+
+              <div class="dl-progress"><div class="dl-progress-fill" id="dl-progress-fill"></div></div>
+              <div class="dl-timeline" id="dl-timeline">
+                <div class="dl-step"><span>Timeline ready — click <strong>Run Skydive Demo</strong>, use an action button, or click/right-click directly on the stage above.</span><span class="mut mono">00:00</span></div>
+              </div>
             </div>
           </div>
-        </div>
-        <div class="card">
-          <h3>Auto-Update System (Ed25519 Signed)</h3>
-          <p class="mut">Run <code>python tools/gen_update_key.py</code> on your PC to generate your private key for GitHub Secret <code>SPS_FORGE_UPDATE_PRIVATE_KEY</code>.</p>
-          <button id="btn-check-upd" class="btn">Check for SPS Forge Updates</button>
-        </div>
-      </section>
+        </section>
+
+        <!-- VIEW 3: SMART VOICE & LYRICS STUDIO (16GB RAM CPU-ONLY) -->
+        <section class="view" id="view-voice">
+          <div class="studio-pad">
+            <div class="studio-head">
+              <div>
+                <h2>Smart Voice &amp; Lyrics Studio</h2>
+                <div class="mut">Type a normal command in any language. SPS Forge detects the language, mood, and genre, writes structured lyrics, and optimizes audio playback for a <strong>16 GB RAM CPU-only</strong> computer.</div>
+              </div>
+              <span class="pill ok">CPU-Only · 16 GB Ready</span>
+            </div>
+
+            <div class="card" style="margin-bottom:14px;">
+              <label class="mut" for="voice-cmd" style="display:block;margin-bottom:6px;font-weight:600;">Normal command (any language)</label>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <input id="voice-cmd" style="flex:1;min-width:220px;" placeholder="e.g. Emotional Bengali rain song at night, slow acoustic / Energetic Hindi gym rap / Calm English lullaby" />
+                <button class="btn pri" id="btn-voice-gen">✦ Quick Lyrics</button>
+                <button class="btn pri" id="btn-voice-gen-full">♪ Generate Full Song (chunked, 5 min+)</button>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center;">
+                <select id="voice-lang" style="width:auto;">
+                  <option value="auto">Language: Auto-detect</option>
+                  <option value="en">English</option>
+                  <option value="hi">Hindi (हिन्दी)</option>
+                  <option value="bn">Bengali (বাংলা)</option>
+                  <option value="es">Spanish (Español)</option>
+                  <option value="fr">French (Français)</option>
+                  <option value="ja">Japanese (日本語)</option>
+                  <option value="ko">Korean (한국어)</option>
+                  <option value="ar">Arabic (العربية)</option>
+                </select>
+                <select id="voice-style" style="width:auto;">
+                  <option value="auto">Style: Auto-match</option>
+                  <option value="acoustic">Soft Acoustic</option>
+                  <option value="lofi">Lo-fi Chill</option>
+                  <option value="rap">Energetic Rap</option>
+                  <option value="cinematic">Cinematic Ballad</option>
+                  <option value="podcast">Clear Voiceover</option>
+                </select>
+                <select id="voice-length" style="width:auto;" title="Target length for Generate Full Song">
+                  <option value="short">~1 min (4 parts)</option>
+                  <option value="medium">~3 min (8 parts)</option>
+                  <option value="long" selected>5 min+ (14 parts)</option>
+                </select>
+                <span class="pill" id="voice-detected">Ready</span>
+                <span class="pill" id="voice-engine-pill" title="Whether a local Ollama model was found on 127.0.0.1:11434">Lyrics engine: checking…</span>
+                <span class="pill" id="audiocpp-pill" title="Whether a local audio.cpp server was found">Audio engine: checking…</span>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;align-items:center;">
+                <input id="audiocpp-url" style="width:240px;" placeholder="audio.cpp server URL (e.g. http://127.0.0.1:8090)" value="http://127.0.0.1:8090" />
+                <button class="btn sm" id="btn-audiocpp-recheck">Recheck</button>
+                <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;" title="When off, always use the lightweight browser voice + synthesized pad even if audio.cpp is available">
+                  <input type="checkbox" id="chk-use-audiocpp" style="width:auto;" checked /> Use audio.cpp when available
+                </label>
+                <button class="btn sm" id="btn-audiocpp-unload" title="Ask audio.cpp to unload its models from RAM — do this before loading/using your LLM">Free audio.cpp RAM</button>
+              </div>
+              <div class="voice-progress hidden" id="voice-progress-wrap">
+                <div class="dl-progress"><div class="dl-progress-fill" id="voice-progress-fill"></div></div>
+                <div class="mut mono" id="voice-progress-text" style="font-size:11px;margin-top:4px;">Idle</div>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="card">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:6px;">
+                  <strong>Generated Lyrics &amp; Structure</strong>
+                  <span class="mut mono" id="voice-duration" style="font-size:11px;">—</span>
+                  <div style="display:flex;gap:6px;">
+                    <button class="btn sm" id="btn-lyrics-copy">Copy</button>
+                    <button class="btn sm" id="btn-lyrics-save">Save to Sandbox</button>
+                    <button class="btn sm" id="btn-lyrics-lrc">Export .lrc</button>
+                  </div>
+                </div>
+                <div class="lyrics-out" id="lyrics-out">Write a command above, then click "Quick Lyrics" for one verse/chorus, or "Generate Full Song" to build a complete 5 minute+ structure part-by-part.</div>
+              </div>
+
+              <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <strong>CPU Audio Preview</strong>
+                  <span class="mut mono" id="voice-bpm">92 BPM</span>
+                </div>
+                <div class="wave-wrap" id="wave-wrap"></div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn pri" id="btn-voice-play">▶ Speak / Play Preview</button>
+                  <button class="btn" id="btn-voice-stop">■ Stop</button>
+                </div>
+                <div style="border-top:1px solid var(--line);padding-top:12px;">
+                  <div style="display:flex;justify-content:space-between;font-size:12px;">
+                    <span><strong>16 GB RAM CPU Budget</strong></span>
+                    <span class="mono mut" id="cpu-ram-txt">~2.4 GB / 16 GB</span>
+                  </div>
+                  <div class="ram-meter"><div class="ram-meter-fill" id="cpu-ram-fill"></div></div>
+                  <div class="mut" style="font-size:11.5px;">Uses lightweight CPU-safe synthesis (Piper/Kokoro/local browser speech + optional Ollama lyrics on 127.0.0.1:11434) with 0 GPU required.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: SANDBOX TOOLS (GREP, EDIT, TEST, PKG, ZIP64, RESET) -->
+        <section class="view" id="view-tools">
+          <div class="studio-pad">
+            <div class="studio-head">
+              <div>
+                <h2>Sandbox Tools &amp; Big-File Engine</h2>
+                <div class="mut">Claude-like isolated workspace. Run commands, grep, edit files, install packages, run tests, build 1 GB+ ZIP64 archives, or reset the entire sandbox without ever touching your OS.</div>
+              </div>
+              <div style="display:flex;gap:8px;">
+                <button class="btn" id="btn-tools-repair">Repair Sandbox</button>
+                <button class="btn danger" id="btn-tools-clear">Reset Whole Sandbox</button>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="card">
+                <h3 style="margin:0 0 8px;">🔍 Grep inside Sandbox</h3>
+                <input id="grep-query" placeholder="Search text or code (e.g. TODO, def main)" style="margin-bottom:8px;" />
+                <button class="btn pri sm" id="btn-run-grep">Run Grep</button>
+                <div class="log-box" id="grep-out" style="margin-top:10px;min-height:90px;">Matches will appear here.</div>
+              </div>
+
+              <div class="card">
+                <h3 style="margin:0 0 8px;">✎ Edit File (Search &amp; Replace)</h3>
+                <input id="edit-path" placeholder="Sandbox file path (e.g. app.py)" style="margin-bottom:6px;" />
+                <textarea id="edit-old" rows="2" placeholder="Exact oldText to replace" style="margin-bottom:6px;"></textarea>
+                <textarea id="edit-new" rows="2" placeholder="New text" style="margin-bottom:8px;"></textarea>
+                <button class="btn pri sm" id="btn-run-edit">Apply Edit</button>
+              </div>
+
+              <div class="card">
+                <h3 style="margin:0 0 8px;">📦 Big ZIP64 Archive (1 GB+ Safe)</h3>
+                <input id="zip-src" placeholder="Source folder/file in sandbox (blank = whole sandbox)" style="margin-bottom:6px;" />
+                <input id="zip-out" placeholder="Output archive name (e.g. backup_big.zip)" value="backup_big.zip" style="margin-bottom:8px;" />
+                <button class="btn pri sm" id="btn-run-zip">Create Streaming ZIP64</button>
+              </div>
+
+              <div class="card">
+                <h3 style="margin:0 0 8px;">⚙ Packages &amp; Tests</h3>
+                <div style="display:flex;gap:6px;margin-bottom:8px;">
+                  <select id="pkg-mgr" style="width:92px;"><option value="pip">pip</option><option value="npm">npm</option></select>
+                  <input id="pkg-name" placeholder="Package name (needs Net ON)" />
+                  <button class="btn sm" id="btn-run-pkg">Install</button>
+                </div>
+                <button class="btn sm" id="btn-run-tests">✓ Auto-Run Test Suite in Sandbox</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 5: SKILLS & RULES -->
+        <section class="view" id="view-skills">
+          <div class="studio-pad">
+            <div class="studio-head">
+              <div>
+                <h2>Skills &amp; Sandbox Rules</h2>
+                <div class="mut">Built-in safety rules and agent skills bundled with SPS Forge.</div>
+              </div>
+            </div>
+            <div class="grid-3" id="skills-grid"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 6: SETTINGS & RAM -->
+        <section class="view" id="view-settings">
+          <div class="studio-pad">
+            <div class="studio-head">
+              <div>
+                <h2>Settings, RAM &amp; Sandbox Guard</h2>
+                <div class="mut">Tune OOM safety limits for your 16 GB RAM CPU-only machine and manage sandbox isolation.</div>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="card">
+                <h3 style="margin:0 0 8px;">RAM &amp; OOM Watchdog</h3>
+                <label class="mut">Model size (MB)</label>
+                <input id="oom-model" type="number" value="4400" style="margin:4px 0 8px;" />
+                <label class="mut">Context size (tokens)</label>
+                <input id="oom-ctx" type="number" value="4096" style="margin:4px 0 10px;" />
+                <button class="btn pri sm" id="btn-oom-check">Check safe RAM headroom</button>
+                <div class="mut" id="oom-result" style="margin-top:8px;">Ready to check.</div>
+              </div>
+              <div class="card">
+                <h3 style="margin:0 0 8px;">Auto-Update &amp; Check for Updates</h3>
+                <p class="mut" style="margin:0 0 10px;">Uses the same GitHub Releases + SHA-256 verification flow as SPS Browser. Current version: <strong class="mono">v3.2.0</strong>.</p>
+                <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:10px;cursor:pointer;">
+                  <input type="checkbox" id="chk-auto-update" checked style="width:auto;" />
+                  <span>Automatically check for updates on startup</span>
+                </label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                  <button class="btn pri sm" id="btn-check-update">Check for updates</button>
+                  <a class="btn sm" id="link-releases" href="https://github.com/spscompany-rikdev/sps-forge/releases/latest" target="_blank" rel="noopener" style="text-decoration:none;">Open Releases</a>
+                </div>
+                <div class="mut" id="update-status" style="margin-top:8px;">Ready to check GitHub Releases.</div>
+                <div style="border-top:1px solid var(--line);margin-top:12px;padding-top:10px;">
+                  <label class="mut" for="upd-key-input" style="display:block;margin-bottom:4px;font-weight:600;">Verify 26-digit update key</label>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <input id="upd-key-input" maxlength="26" placeholder="Enter 26-digit update key" style="flex:1;min-width:180px;" />
+                    <button class="btn sm" id="btn-verify-upd-key">Verify key</button>
+                  </div>
+                  <div class="mut" id="upd-key-status" style="margin-top:6px;">Uses SHA-256 + constant-time comparison (raw key is never stored in repo).</div>
+                </div>
+              </div>
+              <div class="card">
+                <h3 style="margin:0 0 8px;">Sandbox Safety Switches</h3>
+                <p class="mut">Internet access is OFF by default. Resetting the sandbox wipes only the isolated folder — never your OS files.</p>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+                  <button class="btn sm" id="btn-set-net">Toggle Sandbox Internet</button>
+                  <button class="btn sm" id="btn-set-repair">Repair Sandbox</button>
+                  <button class="btn sm danger" id="btn-set-clear">Reset Whole Sandbox</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
     </main>
 
-    <!-- Right Collapsible Live Sandbox Sidebar (Read-Only AI Execution Monitor) -->
-    <aside id="sb-sidebar" class="sb-sidebar">
-      <div class="sb-side-head">
-        <b>Live Sandbox</b>
-        <span id="sb-side-net" class="pill net-off">NET OFF</span>
+    <!-- RIGHT ARTIFACT / SANDBOX PANEL -->
+    <aside class="sidebar-right" id="sidebar-right">
+      <div class="rtabs">
+        <button class="rtab active" data-rtab="files">Files</button>
+        <button class="rtab" data-rtab="term">Terminal</button>
+        <button class="rtab" data-rtab="logs">Logs</button>
       </div>
-      <div class="sb-side-actions">
-        <button id="btn-side-net" class="btn full">Enable Internet</button>
-        <div class="row-tight">
-          <button id="btn-side-clear" class="btn">Clear</button>
-          <button id="btn-side-repair" class="btn pri">1-Click Repair</button>
+
+      <!-- Files & Chunked Big-File Reader -->
+      <div class="rpane active" id="rpane-files">
+        <div style="display:flex;gap:6px;align-items:center;justify-content:space-between;">
+          <strong style="font-size:12.5px;">Sandbox Files</strong>
+          <div style="display:flex;gap:4px;">
+            <button class="btn sm" id="btn-files-refresh">↻</button>
+            <button class="btn sm danger" id="btn-files-reset" title="Reset whole sandbox">Reset</button>
+          </div>
+        </div>
+        <div id="files-list" style="display:flex;flex-direction:column;gap:6px;">
+          <div class="mut">Loading sandbox files...</div>
+        </div>
+        <div style="border-top:1px solid var(--line);padding-top:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <strong style="font-size:12px;">Chunked Viewer (1 GB+ safe)</strong>
+            <span class="mut mono" style="font-size:11px;" id="chunk-info">—</span>
+          </div>
+          <div class="log-box" id="chunk-view" style="min-height:110px;">Select a file above to read in safe chunks.</div>
         </div>
       </div>
-      <div class="mut sb-side-note">Read-only AI execution stream. Manual user shell commands are disabled for safety.</div>
-      <div id="sb-side-log" class="sb-side-log"></div>
-    </aside>
-  </div>
 
-  <!-- Permission Modal -->
-  <div id="perm-modal" class="modal hidden">
-    <div class="modal-card">
-      <h3>Permission Required</h3>
-      <p id="perm-msg" class="mut"></p>
-      <div class="row-actions end">
-        <button id="perm-deny" class="btn">Deny</button>
-        <button id="perm-allow" class="btn pri">Allow</button>
+      <!-- Sandbox Terminal -->
+      <div class="rpane" id="rpane-term">
+        <div style="display:flex;gap:6px;">
+          <input id="term-cmd" placeholder="Command inside sandbox (e.g. ls -la)" />
+          <button class="btn pri sm" id="btn-term-run">Run</button>
+        </div>
+        <div class="term-out" id="term-out">SPS Forge Sandbox Terminal ready.
+Destructive host commands are hard-blocked by Rust + Zig guards.</div>
       </div>
-    </div>
+
+      <!-- Live Logs -->
+      <div class="rpane" id="rpane-logs">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:12.5px;">Execution Log</strong>
+          <button class="btn sm" id="btn-logs-refresh">Refresh</button>
+        </div>
+        <div class="log-box" id="sb-logs" style="max-height:none;flex:1;">No runs yet.</div>
+      </div>
+    </aside>
   </div>
 
   <script src="assets/app.js"></script>

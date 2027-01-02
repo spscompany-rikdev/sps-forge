@@ -1641,7 +1641,20 @@ impl ForgeApp {
             painter.circle_filled(self.cursor_ring, 18.0, Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 14));
             painter.circle_stroke(self.cursor_ring, 14.0, Stroke::new(1.5_f32, t.accent2));
             painter.circle_filled(pos, 3.0, Color32::WHITE);
-            ctx.request_repaint();
+            // BUG FIX (RAM/CPU): this used to call request_repaint() with no delay, which tells
+            // egui to redraw as fast as possible for as long as the mouse hovers the window —
+            // continuous max-rate repainting just to animate a decorative cursor trail. That
+            // competes with the CPU a local CPU-only LLM needs, and the constant relayout/repaint
+            // churn adds unnecessary allocator activity too. Two changes: (1) cap the repaint
+            // rate to ~45 FPS via request_repaint_after instead of an immediate request, and
+            // (2) stop requesting repaints at all once the ring has visually caught up to the
+            // pointer (distance below 0.4px) — an idle, hovering-but-not-moving mouse should
+            // cost nothing.
+            let dx = pos.x - self.cursor_ring.x;
+            let dy = pos.y - self.cursor_ring.y;
+            if (dx * dx + dy * dy) > 0.16 {
+                ctx.request_repaint_after(Duration::from_millis(22));
+            }
         }
     }
 }
@@ -2163,33 +2176,25 @@ fn tool_fetch_url(url: &str) -> Result<String, String> {
     }
 }
 
-fn is_dangerous_sandbox_cmd(cmd: &str) -> bool {
-    let lc = cmd.to_lowercase();
-    for bad in [
-        "rm -rf /",
-        "rm -rf /*",
-        "mkfs",
-        "dd if=",
-        ":(){",
-        "shutdown",
-        "reboot",
-        "format c:",
-        "del /f /s /q c:\\",
-    ] {
-        if lc.contains(bad) {
-            return true;
-        }
-    }
-    false
-}
-
 fn tool_sandbox_run_sync(cmd_str: &str, work_dir: &str, allow_net: bool) -> (bool, String) {
     let trimmed = cmd_str.trim();
     if trimmed.is_empty() {
         return (false, "Empty command".to_string());
     }
-    if is_dangerous_sandbox_cmd(trimmed) {
-        return (false, "Blocked by SPS Forge safety guard: destructive command refused.".to_string());
+    // BUG FIX: this is the path the AI agent itself uses to run commands autonomously
+    // (tool calls "sandbox_run"/"run"/"bash"/"shell"/"sandbox_pkg"), yet it used to be
+    // gated by a short, hand-rolled blocklist here (`is_dangerous_sandbox_cmd`) that was
+    // missing sudo/doas/pkexec, "rm -rf ~", "rm -rf *", chmod/chown, reg delete, diskpart,
+    // bcdedit, vssadmin, net user, and more — all of which ARE blocked for manually-typed
+    // sandbox commands via `classify_command`. That meant the AI's own autonomous commands
+    // were checked against a WEAKER guard than a human typing directly into the sandbox box,
+    // which is backwards. Route through the same shared, synced policy engine instead.
+    // FullAuto here means "apply the hard-block list" (still refuses every destructive
+    // pattern); it does not skip confirmation for anything that was otherwise going to
+    // need it, since this function is only reached once a tool call has already been
+    // dispatched by the agent loop.
+    if classify_command(trimmed, PermissionMode::FullAuto) == CommandDecision::Block {
+        return (false, "Blocked by SPS Forge safety guard: destructive or privileged command refused.".to_string());
     }
     let (tx, rx) = mpsc::channel();
     let c = trimmed.to_string();
@@ -2633,7 +2638,14 @@ fn run_agent_with_tools(
     }
 
     if auto_clean && is_agent_mode {
-        let _ = tool_sandbox_run_sync("rm -rf /tmp/* /var/cache/apk/*", work_dir, false);
+        // Intentionally bypasses tool_sandbox_run_sync's classify_command guard: that guard
+        // (correctly) blocks any "rm -rf /..." coming from the AI or user since it can't tell
+        // a sandboxed container path from a real host path. This exact string is a fixed,
+        // non-attacker-controlled literal whose "/tmp" and "/var/cache/apk" are the bwrap
+        // container's own private tmpfs and package cache (see sandbox_exec_blocking's
+        // "--tmpfs /tmp" bind) — not host paths — so it's safe to run directly.
+        let (cleanup_tx, _cleanup_rx) = mpsc::channel();
+        sandbox_exec_blocking("rm -rf /tmp/* /var/cache/apk/*", work_dir, false, &cleanup_tx);
     }
 
     Ok(final_reply)
@@ -3267,16 +3279,37 @@ fn score_release_asset(url: &str, which: &str, os: &str, arch: &str) -> Option<i
         _ => {}
     }
 
+    // Small tiebreaker for engines (like audio.cpp) that ship multiple CPU build variants
+    // (e.g. "-cpu-fast", "-cpu-balance", "-cpu-portable"): prefer the lighter-weight variants,
+    // consistent with leaving RAM/CPU headroom for a local LLM sharing the same machine.
+    // Doesn't affect llama.cpp/whisper.cpp, whose release assets don't use these names.
+    if fname.contains("portable") {
+        score += 3;
+    } else if fname.contains("balance") || fname.contains("balanced") {
+        score += 2;
+    }
+
     Some(score)
 }
 
 fn find_best_release_asset(which: &str) -> Result<String, String> {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
-    let repo = if which == "llama.cpp" {
-        "ggml-org/llama.cpp"
-    } else {
-        "ggml-org/whisper.cpp"
+    // BUG FIX: this used to be a two-way if/else — "llama.cpp" got its real repo, and
+    // EVERYTHING else (including "audio.cpp") silently fell through to whisper.cpp's repo.
+    // That meant clicking "Install audio.cpp" in the Voice panel actually downloaded and
+    // installed whisper.cpp (a speech-to-text engine with no TTS/music-generation capability
+    // at all) with no error or indication anything was wrong.
+    let repo = match which {
+        "llama.cpp" => "ggml-org/llama.cpp",
+        "whisper.cpp" => "ggml-org/whisper.cpp",
+        "audio.cpp" => "0xShug0/audio.cpp",
+        other => {
+            return Err(format!(
+                "Unknown engine '{}': no known GitHub repo mapping. Add one in find_best_release_asset() before installing.",
+                other
+            ))
+        }
     };
     let endpoints = [
         format!("https://api.github.com/repos/{}/releases/latest", repo),
@@ -3443,13 +3476,20 @@ fn download_file_blocking(url: &str, dir: &str, filename: &str, tx: &mpsc::Sende
     }
 }
 
+// BUG FIX: this previously invoked a guessed binary/flag interface ("audio-cli"/"acestep-cli"
+// with -m/-p/-o flags) that doesn't match real audio.cpp at all, and even fell back to
+// "whisper-cli" — which is whisper.cpp's speech-TO-text binary and cannot generate audio FROM
+// text in the first place, so that fallback could never have worked. The real interface (per
+// audio.cpp's own docs) is a single CLI binary, `audiocpp_cli`, driven by --task/--model/
+// --backend/--text/--out flags. --backend cpu is forced explicitly since this app targets
+// CPU-only machines and letting it auto-pick could otherwise try an unavailable CUDA/Metal/
+// Vulkan backend. --family is intentionally omitted: it speeds up model loading when known,
+// but audio.cpp treats it as optional (auto-discovery fallback) and this app doesn't currently
+// track which family a scanned model belongs to — add --family here if you do.
 fn run_voice_generate_blocking(model_path: &str, model_name: &str, text: &str, lang: &str, out_wav: &Path, tx: &mpsc::Sender<EngineEvent>) -> String {
     let _ = tx.send(EngineEvent::Status(format!("Running {} ({})...", model_name, lang)));
-    let bin = find_engine_binary("audio-cli")
-        .or_else(|| find_engine_binary("acestep-cli"))
-        .or_else(|| find_engine_binary("whisper-cli"));
-    let Some(bin_path) = bin else {
-        return "audio.cpp / acestep-cli / whisper-cli is not installed yet. Click 'Install audio.cpp' or open Downloads & Engines to install it.".to_string();
+    let Some(bin_path) = find_engine_binary("audiocpp_cli") else {
+        return "audio.cpp (audiocpp_cli) is not installed yet. Click 'Install audio.cpp' or open Downloads & Engines to install it.".to_string();
     };
     let mut cmd = Command::new(&bin_path);
     #[cfg(target_os = "windows")]
@@ -3457,19 +3497,26 @@ fn run_voice_generate_blocking(model_path: &str, model_name: &str, text: &str, l
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.arg("-m")
-        .arg(model_path)
-        .arg("-p")
-        .arg(text)
-        .arg("-o")
-        .arg(out_wav);
+    cmd.arg("--task").arg("tts");
+    cmd.arg("--model").arg(model_path);
+    cmd.arg("--backend").arg("cpu");
+    cmd.arg("--text").arg(text);
+    cmd.arg("--out").arg(out_wav);
+    let lang = lang.trim();
+    if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
+        cmd.arg("--request-option").arg(format!("language={}", lang));
+    }
     match cmd.output() {
         Ok(out) if out.status.success() => format!("Generated audio saved to {}", out_wav.to_string_lossy()),
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr);
-            format!("Voice engine exited {:?}: {}", out.status.code(), err.lines().next().unwrap_or("check audio.cpp flags"))
+            format!(
+                "audiocpp_cli exited {:?}: {}",
+                out.status.code(),
+                err.lines().next().unwrap_or("check audio.cpp flags — if this model needs a --family, add it to this command")
+            )
         }
-        Err(e) => format!("Failed launching voice engine: {}", e),
+        Err(e) => format!("Failed launching audiocpp_cli: {}", e),
     }
 }
 
@@ -3549,9 +3596,21 @@ fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
+// Cap the sandboxed command's own address-space size via the shell's `ulimit -v` (portable,
+// no extra dependency, covers the command and anything it forks). Previously nothing capped
+// this at all: a runaway or mistaken AI-run command had no memory ceiling and could consume
+// RAM without bound, directly competing with the local LLM this app shares the machine with.
+// 3 GB is generous for ordinary dev/build commands while leaving headroom for the model + OS.
+fn memory_guarded_cmd(cmd_str: &str) -> String {
+    format!("ulimit -v 3145728 2>/dev/null; {}", cmd_str)
+}
+
 fn sandbox_exec_blocking(cmd_str: &str, _work_dir: &str, allow_net: bool, tx: &mpsc::Sender<SandboxEvent>) {
     // STRICT ISOLATION: Commands ALWAYS run inside the dedicated sandbox directory, never user's host folders.
     let target_dir = sandbox_scratch_dir();
+    // NOTE: the memory guard below is only applied on the POSIX-shell (`sh -c`) branches —
+    // plain Windows `cmd /C` has no `ulimit` builtin, so injecting it there would break
+    // every command on that fallback path instead of guarding it.
 
     #[cfg(target_os = "linux")]
     {
@@ -3583,7 +3642,8 @@ fn sandbox_exec_blocking(cmd_str: &str, _work_dir: &str, allow_net: bool, tx: &m
         if allow_net {
             cmd.arg("--share-net");
         }
-        cmd.args(["/bin/sh", "-c", cmd_str]);
+        let guarded = memory_guarded_cmd(cmd_str);
+        cmd.args(["/bin/sh", "-c", &guarded]);
         stream_cmd_output(cmd, tx);
     }
 
@@ -3597,7 +3657,8 @@ fn sandbox_exec_blocking(cmd_str: &str, _work_dir: &str, allow_net: bool, tx: &m
             } else {
                 "export http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9; "
             };
-            let wrapped = format!("mkdir -p /work && cd /work && {}{}", net_prefix, cmd_str);
+            // WSL's Alpine distro runs a real POSIX sh, so the same ulimit guard applies here.
+            let wrapped = format!("ulimit -v 3145728 2>/dev/null; mkdir -p /work && cd /work && {}{}", net_prefix, cmd_str);
             let mut cmd = Command::new(wsl_bin());
             cmd.creation_flags(CREATE_NO_WINDOW)
                 .args(["-d", "sps-forge-alpine", "--", "sh", "-c", &wrapped]);
@@ -3631,27 +3692,98 @@ fn sandbox_exec_blocking(cmd_str: &str, _work_dir: &str, allow_net: bool, tx: &m
             net_rule,
             target_dir.to_string_lossy()
         );
+        let guarded = memory_guarded_cmd(cmd_str);
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
-        cmd.args(["-p", &profile, "/bin/sh", "-c", cmd_str]).current_dir(&target_dir);
+        cmd.args(["-p", &profile, "/bin/sh", "-c", &guarded]).current_dir(&target_dir);
         stream_cmd_output(cmd, tx);
     }
 }
 
+// BUG FIX (RAM): this used to call `cmd.output()`, which reads the child's ENTIRE stdout and
+// stderr into memory as Vec<u8> before the caller ever gets to apply the 200/80-line display
+// cap below. A command that produces a huge amount of output (even one that's eventually
+// killed by the new `ulimit -v` guard) could spike RSS well past that cap before the cap ever
+// had a chance to matter. Reads incrementally from piped stdout/stderr instead, each capped at
+// a fixed byte budget, so peak memory for a single command's output is bounded up front rather
+// than depending on the command cooperating with a limit applied after the fact.
+const MAX_STREAM_BYTES_PER_STDIO: usize = 262_144; // 256 KB cap per stream, matches the cpp host's cap
+fn read_capped<R: Read>(mut reader: R, tx: &mpsc::Sender<SandboxEvent>, is_err: bool, take: usize) {
+    let mut buf = [0u8; 8192];
+    let mut total = 0usize;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut lines_sent = 0usize;
+    let mut truncated_notice_sent = false;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if total >= MAX_STREAM_BYTES_PER_STDIO {
+            // Keep draining so the child never blocks on a full pipe, but stop retaining bytes.
+            if !truncated_notice_sent {
+                let _ = tx.send(SandboxEvent::Line(
+                    "... (output exceeded 256 KB; redirect to a file in the sandbox and use chunked reader)".to_string(),
+                ));
+                truncated_notice_sent = true;
+            }
+            continue;
+        }
+        let remaining = MAX_STREAM_BYTES_PER_STDIO - total;
+        let slice = &buf[..n.min(remaining)];
+        total += slice.len();
+        carry.extend_from_slice(slice);
+        while let Some(pos) = carry.iter().position(|&b| b == b'\n') {
+            if lines_sent >= take { carry.clear(); break; }
+            let line_bytes: Vec<u8> = carry.drain(..=pos).collect();
+            let line = decode_win_output(&line_bytes);
+            let line = line.trim_end_matches(|c| c == '\r' || c == '\n');
+            let _ = tx.send(SandboxEvent::Line(if is_err { format!("ERROR: {}", line) } else { line.to_string() }));
+            lines_sent += 1;
+        }
+    }
+    if !carry.is_empty() && lines_sent < take {
+        let line = decode_win_output(&carry);
+        let _ = tx.send(SandboxEvent::Line(if is_err { format!("ERROR: {}", line) } else { line }));
+    }
+}
+
 fn stream_cmd_output(mut cmd: Command, tx: &mpsc::Sender<SandboxEvent>) {
-    match cmd.output() {
-        Ok(out) => {
-            let stdout = decode_win_output(&out.stdout);
-            let stderr = decode_win_output(&out.stderr);
-            for line in stdout.lines().take(200) {
-                let _ = tx.send(SandboxEvent::Line(line.to_string()));
-            }
-            for line in stderr.lines().take(80) {
-                let _ = tx.send(SandboxEvent::Line(format!("ERROR: {}", line)));
-            }
-            let _ = tx.send(SandboxEvent::Done {
-                ok: out.status.success(),
-                summary: format!("Exited with status {:?}", out.status.code()),
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            // Read stdout and stderr CONCURRENTLY (stderr on its own thread). Reading them one
+            // after another can deadlock: if the child writes enough to the pipe we haven't
+            // started reading yet, it blocks on a full OS pipe buffer while we're still blocked
+            // reading the other one. `Command::output()` (what this replaced) handled that
+            // internally; doing it manually for the byte-capped reader needs the same care.
+            let err_handle = stderr.map(|err| {
+                let tx_err = tx.clone();
+                thread::spawn(move || read_capped(err, &tx_err, true, 80))
             });
+            if let Some(out) = stdout {
+                read_capped(out, tx, false, 200);
+            }
+            if let Some(h) = err_handle {
+                let _ = h.join();
+            }
+            match child.wait() {
+                Ok(status) => {
+                    let _ = tx.send(SandboxEvent::Done {
+                        ok: status.success(),
+                        summary: format!("Exited with status {:?}", status.code()),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(SandboxEvent::Done {
+                        ok: false,
+                        summary: format!("Failed waiting on sandbox command: {}", e),
+                    });
+                }
+            }
         }
         Err(e) => {
             let _ = tx.send(SandboxEvent::Done {
@@ -4305,11 +4437,55 @@ fn render_ram_bar(ui: &mut egui::Ui, t: ThemePack, avail_mb: u64, model_mb: u64,
     });
 }
 
+const MAX_RETAINED_MESSAGES: usize = 300;
+const MAX_RETAINED_MESSAGE_CHARS: usize = 2_000_000; // ~2MB of text kept in RAM for chat history, total
+
+impl ForgeApp {
+    // BUG FIX (RAM): `self.messages` was pushed to on every chat/agent turn with no cap anywhere,
+    // so a long coding/agent session (which is exactly the kind of session this app is built
+    // for) would grow chat history in memory without bound — directly competing with the RAM a
+    // local LLM needs, which is the one resource this app is supposed to protect. Trims from the
+    // oldest end, by both message count and total character count (large tool outputs/code
+    // blocks can make a handful of messages heavier than hundreds of short ones).
+    fn trim_message_history(&mut self) {
+        while self.messages.len() > MAX_RETAINED_MESSAGES {
+            self.messages.remove(0);
+        }
+        let mut total: usize = self.messages.iter().map(|m| m.text.len() + m.meta.len()).sum();
+        while total > MAX_RETAINED_MESSAGE_CHARS && self.messages.len() > 1 {
+            let removed = self.messages.remove(0);
+            total -= removed.text.len() + removed.meta.len();
+        }
+        // Same issue one level up: every saved chat session keeps its own full message history
+        // in memory for the entire app lifetime, with only a UI *display* limit (take(10)), no
+        // storage cap. Drop the oldest, unpinned sessions once there are too many.
+        const MAX_RETAINED_SESSIONS: usize = 40;
+        if self.sessions.len() > MAX_RETAINED_SESSIONS {
+            let mut removable_idx: Vec<usize> = self
+                .sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.pinned)
+                .map(|(i, _)| i)
+                .collect();
+            // Oldest sessions are at the end of the Vec (new ones are inserted at index 0).
+            removable_idx.sort_unstable_by(|a, b| b.cmp(a));
+            let mut excess = self.sessions.len() - MAX_RETAINED_SESSIONS;
+            for idx in removable_idx {
+                if excess == 0 { break; }
+                self.sessions.remove(idx);
+                excess -= 1;
+            }
+        }
+    }
+}
+
 impl eframe::App for ForgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
         self.handle_shortcuts(ctx);
         self.poll_background(ctx);
+        self.trim_message_history();
         if !self.sandbox_auto_setup_started {
             self.sandbox_auto_setup_started = true;
             if self.sandbox_backend_name.contains("not ready") {
@@ -4606,7 +4782,10 @@ impl eframe::App for ForgeApp {
                     });
                 }
             });
-            ctx.request_repaint();
+            // Same fix as draw_glow_cursor: cap the welcome fade-in to ~30 FPS instead of
+            // repainting as fast as possible. This screen often overlaps with initial model
+            // load, which is exactly when CPU/RAM headroom matters most.
+            ctx.request_repaint_after(Duration::from_millis(33));
             self.draw_glow_cursor(ctx);
             return;
         }

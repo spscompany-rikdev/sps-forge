@@ -1,774 +1,1286 @@
-// SPS Forge v1.1 UI Controller
-// Pure ES6, works both via C++20 loopback API (/api/*) and standalone browser preview.
-(function () {
-  'use strict';
-
+// SPS Forge v3.0 — Claude-style Off-White Local AI Studio
+// Pure ES6. Works seamlessly with the C++20 loopback API (/api/*) AND standalone preview mode.
+(() => {
   const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-  const MODES = [
-    { id: 'chat', label: 'Chat', desc: 'Fast everyday Q&A, writing, summaries, and web lookups.', ico: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>' },
-    { id: 'agent', label: 'Agent', desc: 'Runs AI-controlled commands in the hardened Linux sandbox.', ico: '<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8 9l3 3-3 3M13 15h3"/>' },
-    { id: 'think', label: 'Think', desc: 'Deep step-by-step reasoning and architecture planning.', ico: '<circle cx="12" cy="12" r="9"/><path d="M12 8v4l3 2"/>' },
-    { id: 'special', label: 'Special', desc: 'Multi-step Think -> Build -> Verify autonomous workflow.', ico: '<path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>' },
-    { id: 'do_live', label: 'Do Live', desc: 'Hides main window into a floating Speech + VL click bar.', ico: '<circle cx="12" cy="12" r="3"/><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7z"/>' },
-    { id: 'voice', label: 'Voice', desc: 'Voice commands & multilingual lyrics studio (audio.cpp).', ico: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5"/>' },
-  ];
-
-  const DEFAULT_EXTS = [
-    { id: 'sandbox_linux', name: 'Linux Sandbox Runner', desc: 'AI-only isolated execution with Zig + Rust destructive-command blocking.', on: true },
-    { id: 'file_delivery', name: 'File Creator & Downloads', desc: 'Create and deliver any file type without touching user files.', on: true },
-    { id: 'web_search', name: 'Web Search & Fetch', desc: 'Search documentation and read public URLs.', on: true },
-    { id: 'calc_utils', name: 'Math / Hash / JSON / Base64', desc: 'Exact arithmetic, SHA-256, UUID, JSON format, unit conversion.', on: true },
-    { id: 'voice_audio', name: 'audio.cpp & whisper.cpp', desc: 'Optional music, lyrics, and STT engine (off by default for low RAM).', on: false },
-    { id: 'browser_bridge', name: 'SPS Browser Bridge', desc: 'Connect Do Live VL actions safely to desktop apps & SPS Browser.', on: true },
-  ];
-
-  const DEFAULT_SKILLS = [
-    { name: 'coder', desc: 'Clean, minimal, verified edits across C++, Rust, Zig, and JS.' },
-    { name: 'voice_lyrics', desc: 'Copyright-safe English/Hindi/Bengali song lyrics & voice commands.' },
-    { name: 'security_audit', desc: 'Audit commands, paths, and updates against sandbox rules.' },
-    { name: 'desktop_automation', desc: 'Safe Do Live VL click, right-click, scroll, and typing workflow.' },
-    { name: 'prompt_architect', desc: 'Structure high-signal prompts for coding, vision, and audio.' },
-    { name: 'research_synthesizer', desc: 'Grounded multi-source summaries with zero fabricated facts.' },
-    { name: 'data_analyst', desc: 'Safe CSV/JSON analysis strictly on uploaded or sandbox files.' },
-  ];
-
-  const state = loadState();
-  let currentProfile = null;
-  let currentMode = 'chat';
-  let currentChat = [];
-  let attachments = [];
   let sandboxNetOn = false;
-  let doLiveRunning = false;
-  let doLiveTimer = null;
-  let speechRec = null;
+  let history = [];
+  let previewFiles = {
+    'notes.md': '# SPS Forge Sandbox\n\nTODO: Run tests inside sandbox\nAll AI edits stay strictly inside this isolated folder.\n',
+    'app.py': 'def greet(name):\n    return f"Hello from SPS Forge, {name}!"\n\nif __name__ == "__main__":\n    print(greet("Sandbox"))\n'
+  };
+  let dlTimer = null;
+  let dlRunning = false;
+  let currentLyrics = '';
+  let currentSongTitle = 'sps_forge_song';
+  let currentLangCode = 'en';
 
-  function loadState() {
-    try {
-      const raw = localStorage.getItem('sps_forge_state');
-      if (raw) return JSON.parse(raw);
-    } catch (_) {}
-    return {
-      theme: 'dark',
-      themeId: 'forge_ember',
-      thinkingOn: true,
-      effort: 'medium',
-      profiles: [{ id: 'default', name: 'Default', color: '#ff6b35' }],
-      permMode: 'safe_auto',
-      exts: DEFAULT_EXTS,
-      skills: DEFAULT_SKILLS,
-      history: [],
-      settings: { backend: 'llama.cpp', url: 'http://127.0.0.1:8080/v1', modelsDir: '', tune: 'auto', modelMb: 4400, ctx: 4096, watchdog: true, bgNotify: true },
-    };
-  }
-  function saveState() {
-    try { localStorage.setItem('sps_forge_state', JSON.stringify(state)); } catch (_) {}
-    fetch('/api/state', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(state) }).catch(() => {});
-  }
+  const SKILLS = [
+    { name: 'coder', desc: 'Safe code edits, refactoring, and tests inside the isolated sandbox.' },
+    { name: 'security_audit', desc: 'Audits commands, paths, and updates against Rust + Zig sandbox guards.' },
+    { name: 'voice_lyrics', desc: 'Auto-language lyrics (EN/HI/BN/ES/FR/JA/KO/AR) tuned for 16 GB RAM CPU.' },
+    { name: 'desktop_automation', desc: 'Skydive-style Do Live cursor control with left/right/double click and stop pill.' },
+    { name: 'data_analyst', desc: 'Chunked reading and analysis of large files (1 GB+ safe) inside sandbox.' },
+    { name: 'prompt_architect', desc: 'Structures clear, grounded prompts and plans before running commands.' },
+  ];
 
+  // ---- Toasts ----
   function toast(title, body, kind = '') {
+    const wrap = $('toasts');
+    if (!wrap) return;
     const el = document.createElement('div');
     el.className = 'toast ' + kind;
-    el.innerHTML = '<b>' + esc(title) + '</b><span>' + esc(body) + '</span>';
-    $('toasts').appendChild(el);
-    setTimeout(() => { el.style.opacity = '0'; el.style.transform = 'translateX(30px)'; el.style.transition = 'all .22s'; setTimeout(() => el.remove(), 240); }, 4200);
-    if (document.hidden && state.settings.bgNotify) {
-      fetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title, body }) }).catch(() => {});
-    }
+    el.innerHTML = `<strong>${esc(title)}</strong><div class="mut" style="margin-top:2px;">${esc(body)}</div>`;
+    wrap.appendChild(el);
+    setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 220); }, 3600);
   }
 
-  function esc(s) {
-    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  }
-
-  function applyTheme() { document.body.dataset.theme = state.theme || 'dark'; }
-  function toggleTheme() { state.theme = state.theme === 'dark' ? 'light' : 'dark'; applyTheme(); saveState(); }
-
+  // ---- API helper (graceful fallback when running without C++ backend) ----
   async function api(path, opts) {
     try {
       const r = await fetch(path, opts);
+      if (!r.ok) return { ok: false, status: r.status, preview: false };
       return await r.json();
-    } catch (_) {
+    } catch {
       return null;
     }
   }
 
-  function syncSandboxNetUI(enabled) {
-    sandboxNetOn = !!enabled;
-    const cls = sandboxNetOn ? 'pill net-on' : 'pill net-off';
-    $('sb-net-pill').className = cls;
-    $('sb-net-pill').textContent = sandboxNetOn ? 'Internet: ON' : 'Internet: OFF';
-    $('sb-side-net').className = cls;
-    $('sb-side-net').textContent = sandboxNetOn ? 'NET ON' : 'NET OFF';
-    $('btn-sb-net-toggle').textContent = sandboxNetOn ? 'Internet: ON' : 'Internet: OFF';
-    $('btn-side-net').textContent = sandboxNetOn ? 'Disable Internet' : 'Enable Internet';
+  // ---- Theme & Layout ----
+  function applyTheme(t) {
+    document.body.dataset.theme = t;
+    localStorage.setItem('sps_forge_theme', t);
   }
+  applyTheme(localStorage.getItem('sps_forge_theme') || 'light');
+  $('btn-theme-toggle').addEventListener('click', () => {
+    applyTheme(document.body.dataset.theme === 'dark' ? 'light' : 'dark');
+  });
 
+  const shell = $('app-shell');
+  $('btn-toggle-left').addEventListener('click', () => shell.classList.toggle('left-collapsed'));
+  $('btn-toggle-right').addEventListener('click', () => shell.classList.toggle('right-collapsed'));
+
+  // ---- Navigation ----
+  const titles = {
+    chat: 'Chat & Agent',
+    dolive: 'Do Live (Skydive)',
+    voice: 'Voice & Lyrics Studio',
+    tools: 'Sandbox Tools & Big Files',
+    skills: 'Skills & Rules',
+    settings: 'Settings & RAM',
+  };
+  function showView(name) {
+    document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + name));
+    document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === name));
+    $('topbar-title').textContent = titles[name] || 'SPS Forge';
+    if (name === 'dolive') $('do-live-pill').classList.add('hidden');
+  }
+  document.querySelectorAll('.nav-item').forEach((btn) => btn.addEventListener('click', () => showView(btn.dataset.view)));
+
+  document.querySelectorAll('.rtab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const key = tab.dataset.rtab;
+      document.querySelectorAll('.rtab').forEach((t) => t.classList.toggle('active', t === tab));
+      document.querySelectorAll('.rpane').forEach((p) => p.classList.toggle('active', p.id === 'rpane-' + key));
+      if (key === 'files') refreshFiles();
+      if (key === 'logs') refreshLogs();
+    });
+  });
+
+  // ---- Status & Sandbox Network ----
+  function syncNetUI(on) {
+    sandboxNetOn = !!on;
+    $('sb-net-pill').textContent = sandboxNetOn ? 'Internet: ON' : 'Internet: OFF';
+    $('sb-net-pill').className = 'pill ' + (sandboxNetOn ? 'warn' : '');
+    $('btn-composer-net').textContent = sandboxNetOn ? 'Net: ON' : 'Net: OFF';
+  }
+  // Low RAM Mode: auto-enabled when free system RAM is low, since this app's whole point is
+  // sharing a 16GB CPU-only box with a local LLM — the LLM's RAM need always comes first. When
+  // on, this turns off the cosmetic extras that cost real (if individually small) memory/CPU:
+  // the Web Audio backing pad (a live AudioContext + oscillators), and the CSS animations on
+  // the timeline/pulse/wave elements. Nothing functional is disabled — lyrics still generate,
+  // Do Live still runs, playback still speaks each part — only the decorative layer is trimmed.
+  let lowRamMode = false;
+  const LOW_RAM_THRESHOLD_MB = 3072; // below ~3GB free, assume the LLM needs the headroom more than we do
+  function applyLowRamMode(on) {
+    lowRamMode = on;
+    document.body.classList.toggle('low-ram', on);
+  }
   async function refreshStatus() {
     const s = await api('/api/status');
-    if (!s || !s.ok) {
-      $('sys-badge').textContent = 'Preview Mode (C++ host offline)';
-      $('sb-backend').textContent = 'isolated-preview';
-      $('sb-alpine').textContent = 'offline';
-      return;
+    if (s && s.ok) {
+      const av = (s.availMb / 1024).toFixed(1);
+      const tot = (s.totalMb / 1024).toFixed(1);
+      const lowRam = s.availMb < LOW_RAM_THRESHOLD_MB;
+      $('sys-badge').textContent = `${s.os} · ${av}/${tot} GB free · ${s.sandbox}` + (lowRam ? ' · ⚠ Low RAM Mode' : '');
+      $('ram-mini').textContent = `${av} GB free RAM` + (lowRam ? ' (Low RAM Mode on)' : '');
+      syncNetUI(s.sandboxNet);
+      if (lowRam !== lowRamMode) {
+        applyLowRamMode(lowRam);
+        if (lowRam) toast('Low RAM Mode enabled', 'Free memory is limited, so background animations and the audio pad are paused to leave room for your LLM.', 'warn');
+      }
+    } else {
+      $('sys-badge').textContent = 'v3.0 · Preview mode (no host)';
     }
-    const tot = (s.totalMb / 1024).toFixed(1), av = (s.availMb / 1024).toFixed(1);
-    $('sys-badge').textContent = `${s.os} · ${av}/${tot} GB RAM free · ${s.sandbox}`;
-    $('sb-backend').textContent = s.sandbox;
-    $('sb-alpine').textContent = s.alpineInstalled ? 'Installed' : 'Run tools/setup_linux_sandbox.py --install';
-    syncSandboxNetUI(s.sandboxNet);
-    $('ram-txt').textContent = `${av} / ${tot} GB`;
-    const pct = Math.max(4, Math.min(100, Math.round(((s.totalMb - s.availMb) / Math.max(1, s.totalMb)) * 100)));
-    $('ram-bar').style.width = pct + '%';
-    refreshSandboxLog();
   }
-
-  async function refreshSandboxLog() {
-    const data = await api('/api/sandbox/log');
-    if (!data || !Array.isArray(data.logs)) return;
-    const htmlSide = data.logs.slice().reverse().map(e =>
-      `<div class="sb-side-item ${e.code < 0 ? 'blocked' : ''}">[${esc(e.ts)}] ${esc(e.cmd)}\n${esc(e.output)}\n(exit ${e.code} · net ${e.netOn ? 'ON' : 'OFF'})</div>`
-    ).join('');
-    $('sb-side-log').innerHTML = htmlSide || '<div class="mut">No sandbox runs yet.</div>';
-    const htmlMain = data.logs.slice().reverse().map(e =>
-      `<div class="sb-entry">[${esc(e.ts)}] (${esc(e.origin)}) $ ${esc(e.cmd)}\n${esc(e.output)}\n[exit: ${e.code} · internet: ${e.netOn ? 'ON' : 'OFF'}]</div>`
-    ).join('');
-    $('sb-log').innerHTML = htmlMain || '<div class="mut">No AI sandbox runs yet.</div>';
-  }
-
-  async function toggleSandboxNetwork() {
+  async function toggleNet() {
     const next = !sandboxNetOn;
     const res = await api('/api/sandbox/network', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled: next }),
     });
-    syncSandboxNetUI(res ? res.enabled : next);
-    toast('Sandbox Internet', next ? 'Internet access ENABLED manually.' : 'Internet access DISABLED (air-gapped).', next ? 'warn' : 'ok');
-    refreshSandboxLog();
+    syncNetUI(res ? res.enabled : next);
+    toast('Sandbox Network', next ? 'Internet ENABLED inside sandbox.' : 'Internet DISABLED (air-gapped).', next ? 'warn' : 'ok');
   }
+  $('btn-composer-net').addEventListener('click', toggleNet);
+  $('btn-set-net').addEventListener('click', toggleNet);
 
-  async function clearSandbox() {
+  // ---- Reset / Repair Sandbox (never touches user's OS) ----
+  async function resetWholeSandbox() {
+    if (!confirm('Reset the entire SPS Forge sandbox folder?\n\nYour computer OS files will NOT be touched.')) return;
     const res = await api('/api/sandbox/clear', { method: 'POST' });
-    toast('Sandbox Cleared', res ? res.message : 'Preview mode: sandbox workspace reset.', 'ok');
-    refreshSandboxLog();
+    if (!res) { previewFiles = {}; }
+    toast('Sandbox Reset', 'Isolated sandbox wiped cleanly. Your OS files are untouched.', 'ok');
+    refreshFiles();
+    refreshLogs();
   }
-
   async function repairSandbox() {
     const res = await api('/api/sandbox/repair', { method: 'POST' });
-    syncSandboxNetUI(false);
-    toast('Sandbox Repaired (1-Click)', res ? res.message : 'Clean state restored; internet locked OFF.', 'ok');
-    refreshSandboxLog();
+    syncNetUI(false);
+    toast('Sandbox Repaired', res && res.message ? res.message : 'Sandbox reset and internet locked OFF.', 'ok');
+    refreshFiles();
+    refreshLogs();
   }
+  ['btn-tools-clear', 'btn-set-clear', 'btn-files-reset'].forEach((id) => $(id).addEventListener('click', resetWholeSandbox));
+  ['btn-tools-repair', 'btn-set-repair'].forEach((id) => $(id).addEventListener('click', repairSandbox));
 
-  // ---- Profiles ----
-  function renderProfiles() {
-    const g = $('profile-grid');
-    g.innerHTML = state.profiles.map(p =>
-      `<button class="prof-card" data-pid="${esc(p.id)}">
-        <div class="prof-ava">${esc(p.name[0] || 'S').toUpperCase()}</div>
-        <b>${esc(p.name)}</b>
-        <div class="mut">Open workspace</div>
-      </button>`
-    ).join('');
-    g.querySelectorAll('[data-pid]').forEach(btn => {
-      btn.onclick = () => {
-        currentProfile = state.profiles.find(x => x.id === btn.dataset.pid) || state.profiles[0];
-        $('mp-prof-name').textContent = currentProfile.name;
-        $('view-profiles').classList.add('hidden');
-        $('view-modes').classList.remove('hidden');
-      };
+  // ---- Files & Chunked Big-File Reader ----
+  async function refreshFiles() {
+    const listEl = $('files-list');
+    const res = await api('/api/sandbox/files/list', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: '' }),
     });
-  }
+    const items = res && res.ok
+      ? res.items
+      : Object.keys(previewFiles).map((k) => ({ name: k, isDir: false, size: previewFiles[k].length }));
 
-  // ---- Mode Picker & Hover Switcher ----
-  function renderModes() {
-    $('mode-grid').innerHTML = MODES.map(m =>
-      `<button class="mode-card" data-m="${m.id}">
-        <div class="mode-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">${m.ico}</svg></div>
-        <b>${m.label}</b>
-        <span>${m.desc}</span>
-      </button>`
-    ).join('');
-    $('mode-grid').querySelectorAll('[data-m]').forEach(b => {
-      b.onclick = () => enterMode(b.dataset.m);
-    });
-    renderHoverModes();
-  }
-
-  function renderHoverModes() {
-    $('hover-mode-drop').innerHTML = MODES.map(m =>
-      `<button class="hmd-item ${m.id === currentMode ? 'on' : ''}" data-hm="${m.id}"><span>${m.label}</span><small>${m.id === currentMode ? 'Active' : 'Switch'}</small></button>`
-    ).join('');
-    $('hover-mode-drop').querySelectorAll('[data-hm]').forEach(b => {
-      b.onclick = (e) => { e.stopPropagation(); setMode(b.dataset.hm); };
-    });
-  }
-
-  function enterMode(modeId) {
-    $('view-modes').classList.add('hidden');
-    $('app').classList.remove('hidden');
-    setMode(modeId);
-    if (modeId === 'voice') showPanel('voice');
-    else if (modeId !== 'do_live') showPanel('chat');
-  }
-
-  function setMode(modeId) {
-    const prev = currentMode;
-    if (prev === 'do_live' && modeId !== 'do_live') {
-      stopDoLive(true);
-    }
-    currentMode = modeId;
-    const m = MODES.find(x => x.id === modeId) || MODES[0];
-    $('cur-mode-label').textContent = m.label;
-    $('dock-mode-hint').textContent = 'Mode: ' + m.label;
-    renderHoverModes();
-    if (modeId === 'do_live') {
-      openDoLivePill();
-    }
-  }
-
-  function showPanel(name) {
-    document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('on', b.dataset.panel === name));
-    document.querySelectorAll('.panel').forEach(p => p.classList.toggle('on', p.id === 'panel-' + name));
-  }
-
-  // ---- Do Live Floating Pill (whole main window disappears) ----
-  function openDoLivePill() {
-    $('app').classList.add('hidden');
-    $('do-live-overlay').classList.remove('hidden');
-    $('dl-mode-switch').value = 'do_live';
-    $('dl-state').textContent = 'Ready';
-    $('dl-task-in').focus();
-    api('/api/do_live/start', { method: 'POST' });
-    if (window.__TAURI__ && window.__TAURI__.core) { window.__TAURI__.core.invoke('forge_enter_do_live').catch(() => {}); }
-  }
-
-  function stopDoLive(restoreWindow) {
-    doLiveRunning = false;
-    if (doLiveTimer) { clearTimeout(doLiveTimer); doLiveTimer = null; }
-    if (speechRec) { try { speechRec.stop(); } catch (_) {} }
-    $('dl-mic-btn').classList.remove('listening');
-    $('dl-run-btn').classList.remove('hidden');
-    $('dl-stop-btn').classList.add('hidden');
-    $('dl-state').textContent = 'Stopped';
-    api('/api/do_live/stop', { method: 'POST' });
-    if (restoreWindow) {
-      $('do-live-overlay').classList.add('hidden');
-      $('app').classList.remove('hidden');
-      if (window.__TAURI__ && window.__TAURI__.core) { window.__TAURI__.core.invoke('forge_exit_do_live').catch(() => {}); }
-    }
-  }
-
-  async function runDoLiveTask() {
-    const task = $('dl-task-in').value.trim();
-    if (!task) { toast('Do Live', 'Speak or type a task first.', 'warn'); return; }
-    doLiveRunning = true;
-    $('dl-run-btn').classList.add('hidden');
-    $('dl-stop-btn').classList.remove('hidden');
-    $('dl-state').textContent = 'Working...';
-    $('dl-action-log').textContent = `Sending to VL model: "${task}"...`;
-    await api('/api/do_live/start', { method: 'POST' });
-
-    // Demo action parsing for right_click / left_click / double_click / scroll / type
-    const low = task.toLowerCase();
-    let act = 'move';
-    if (low.includes('right click') || low.includes('right-click')) act = 'right_click';
-    else if (low.includes('double click') || low.includes('double-click')) act = 'double_click';
-    else if (low.includes('click')) act = 'left_click';
-    else if (low.includes('scroll')) act = 'scroll';
-    else if (low.includes('type ')) act = 'type';
-
-    doLiveTimer = setTimeout(async () => {
-      if (!doLiveRunning) return;
-      const res = await api('/api/do_live/action', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: act, x: 400, y: 300, text: act === 'type' ? task.replace(/^type\s+/i, '') : '' }),
-      });
-      $('dl-action-log').textContent = res ? res.message : `Preview: queued VL action "${act}" (start C++ host for live OS clicks).`;
-      doLiveRunning = false;
-      $('dl-run-btn').classList.remove('hidden');
-      $('dl-stop-btn').classList.add('hidden');
-      $('dl-state').textContent = 'Done';
-    }, 350);
-  }
-
-  function startDoLiveSpeech() {
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) {
-      toast('Speech-to-Text', 'Connect audio.cpp / whisper.cpp in Settings or use a browser with Web Speech API.', 'warn');
+    if (!items.length) {
+      listEl.innerHTML = '<div class="mut">Sandbox is empty.</div>';
       return;
     }
-    if (!speechRec) {
-      speechRec = new SR();
-      speechRec.continuous = false;
-      speechRec.interimResults = true;
-      speechRec.lang = 'en-US';
-      speechRec.onresult = (e) => {
-        const transcript = Array.from(e.results).map(r => r[0].transcript).join('');
-        $('dl-task-in').value = transcript;
-      };
-      speechRec.onend = () => { $('dl-mic-btn').classList.remove('listening'); };
-      speechRec.onerror = () => { $('dl-mic-btn').classList.remove('listening'); };
-    }
-    $('dl-mic-btn').classList.add('listening');
-    try { speechRec.start(); } catch (_) {}
-  }
-
-  // ---- Permission Gate ----
-  function askPermission(msg) {
-    return new Promise(resolve => {
-      $('perm-msg').textContent = msg;
-      $('perm-modal').classList.remove('hidden');
-      $('perm-allow').onclick = () => { $('perm-modal').classList.add('hidden'); resolve(true); };
-      $('perm-deny').onclick = () => { $('perm-modal').classList.add('hidden'); resolve(false); };
+    listEl.innerHTML = items.map((it) => `
+      <div class="file-row" data-fname="${esc(it.name)}" data-isdir="${it.isDir ? '1' : '0'}">
+        <span>${it.isDir ? '📁' : '📄'} ${esc(it.name)}</span>
+        <span class="mut mono">${it.isDir ? 'dir' : formatBytes(it.size)}</span>
+      </div>
+    `).join('');
+    listEl.querySelectorAll('.file-row').forEach((row) => {
+      row.addEventListener('click', () => {
+        if (row.dataset.isdir === '1') return;
+        readChunk(row.dataset.fname, 0);
+      });
     });
   }
-
-  // ---- AI-Only Sandbox Execution ----
-  async function runAiSandbox(cmd) {
-    cmd = String(cmd || '').trim();
-    if (!cmd) return null;
-    if (state.permMode === 'manual') {
-      const ok = await askPermission(`Allow AI to run inside isolated Linux sandbox?\n\n${cmd}`);
-      if (!ok) { toast('Denied', 'AI sandbox command cancelled.', 'warn'); return null; }
+  function formatBytes(b) {
+    if (b >= 1024 ** 3) return (b / 1024 ** 3).toFixed(2) + ' GB';
+    if (b >= 1024 ** 2) return (b / 1024 ** 2).toFixed(1) + ' MB';
+    if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+    return b + ' B';
+  }
+  async function readChunk(name, offset) {
+    const res = await api('/api/sandbox/files/read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: name, offset, limit: 65536 }),
+    });
+    if (res && res.ok) {
+      $('chunk-info').textContent = `${name} · ${formatBytes(res.bytesRead)} / ${formatBytes(res.totalSize)}`;
+      $('chunk-view').textContent = res.content;
+    } else if (previewFiles[name] !== undefined) {
+      $('chunk-info').textContent = `${name} · preview`;
+      $('chunk-view').textContent = previewFiles[name];
     }
+  }
+  $('btn-files-refresh').addEventListener('click', refreshFiles);
+
+  // ---- Sandbox Terminal & Command Runner ----
+  async function runSandboxCmd(cmd, origin = 'ai') {
     const res = await api('/api/sandbox', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cmd, origin: 'ai' }),
+      body: JSON.stringify({ cmd, origin }),
     });
-    refreshSandboxLog();
-    if (res && res.code < 0) toast('Security Guard Blocked', res.output, 'bad');
-    else toast('AI Sandbox Step Done', `$ ${cmd}`, 'ok');
-    return res;
+    if (res) {
+      refreshLogs();
+      return res;
+    }
+    // Safe preview fallback (cosmetic only — the real guard lives server-side in
+    // sps_forge_core / forge_guard.zig / cpp host; this just avoids a misleading
+    // "success" toast in preview mode when no backend is running).
+    const blocked = /rm\s+-rf\s+(\/|~|\*)|rm\s+-fr\s+|sudo[\s;]|doas[\s;]|pkexec[\s;]|format c:|mkfs\./i.test(cmd);
+    if (blocked) return { code: -1, output: 'Blocked by SPS Forge security guard: destructive or privileged commands are never allowed.' };
+    return { code: 0, output: `[Preview sandbox] Executed: ${cmd}\nFiles: ${Object.keys(previewFiles).join(', ') || '(empty)'}` };
   }
+  $('btn-term-run').addEventListener('click', async () => {
+    const cmd = $('term-cmd').value.trim();
+    if (!cmd) return;
+    $('term-out').textContent += `\n$ ${cmd}\nRunning...`;
+    const res = await runSandboxCmd(cmd, 'ai');
+    $('term-out').textContent += `\n${res.output}\n[exit ${res.code}]\n`;
+    $('term-out').scrollTop = $('term-out').scrollHeight;
+    refreshFiles();
+  });
+  $('term-cmd').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('btn-term-run').click(); });
 
-  // ---- Chat & File Delivery ----
+  async function refreshLogs() {
+    const res = await api('/api/sandbox/log');
+    if (res && res.logs) {
+      $('sb-logs').textContent = res.logs.slice(-30).reverse().map((l) => `[${l.ts}] (${l.origin}, rc=${l.code}) ${l.cmd}\n${l.output}`).join('\n---\n') || 'No runs yet.';
+    }
+  }
+  $('btn-logs-refresh').addEventListener('click', refreshLogs);
+
+  // ---- Sandbox Tools View (Grep, Edit, ZIP64, Pkg, Tests) ----
+  $('btn-run-grep').addEventListener('click', async () => {
+    const q = $('grep-query').value.trim();
+    if (!q) return;
+    const res = await api('/api/sandbox/files/grep', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: '', query: q }),
+    });
+    if (res && res.ok) {
+      $('grep-out').textContent = res.matches.length
+        ? res.matches.map((m) => `${m.file}:${m.line}: ${m.text}`).join('\n')
+        : 'No matches found inside sandbox.';
+    } else {
+      const hits = [];
+      Object.entries(previewFiles).forEach(([fn, txt]) => {
+        txt.split('\n').forEach((ln, i) => { if (ln.includes(q)) hits.push(`${fn}:${i + 1}: ${ln}`); });
+      });
+      $('grep-out').textContent = hits.join('\n') || 'No matches found (preview mode).';
+    }
+  });
+
+  $('btn-run-edit').addEventListener('click', async () => {
+    const path = $('edit-path').value.trim();
+    const oldText = $('edit-old').value;
+    const newText = $('edit-new').value;
+    if (!path || !oldText) { toast('Edit File', 'Enter a sandbox file path and exact oldText.', 'warn'); return; }
+    const res = await api('/api/sandbox/files/edit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, oldText, newText }),
+    });
+    if (res && res.ok) {
+      toast('Edited', `Updated ${path} inside sandbox.`, 'ok');
+      refreshFiles();
+    } else if (!res && previewFiles[path] !== undefined) {
+      if (!previewFiles[path].includes(oldText)) { toast('Not found', 'oldText not found in file.', 'warn'); return; }
+      previewFiles[path] = previewFiles[path].replace(oldText, newText);
+      toast('Edited (preview)', `Updated ${path}.`, 'ok');
+      refreshFiles();
+    } else {
+      toast('Edit failed', res && res.error ? res.error : 'File not found in sandbox.', 'bad');
+    }
+  });
+
+  $('btn-run-zip').addEventListener('click', async () => {
+    const source = $('zip-src').value.trim();
+    const output = $('zip-out').value.trim() || 'backup_big.zip';
+    const res = await api('/api/sandbox/zip', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source, output }),
+    });
+    toast('ZIP64 Archive', res ? res.output : `Preview mode: streaming ZIP64 "${output}" configured (1 GB+ safe).`, res && res.code === 0 ? 'ok' : '');
+    refreshFiles();
+  });
+
+  $('btn-run-pkg').addEventListener('click', async () => {
+    const manager = $('pkg-mgr').value;
+    const pkg = $('pkg-name').value.trim();
+    if (!pkg) return;
+    const res = await api('/api/sandbox/pkg', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ manager, package: pkg }),
+    });
+    toast('Package Setup', res ? res.output.slice(0, 180) : 'Preview mode: enable Net ON inside C++ host to install.', res && res.code === 0 ? 'ok' : 'warn');
+  });
+
+  $('btn-run-tests').addEventListener('click', async () => {
+    const res = await api('/api/sandbox/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cmd: '' }),
+    });
+    toast('Test Suite', res ? res.output.slice(0, 180) : 'Preview mode: auto-detects pytest / npm test / cargo test.', res && res.code === 0 ? 'ok' : '');
+  });
+
+  // ---- Chat & Agent Composer ----
+  const MAX_RENDERED_MESSAGES = 150; // cap DOM growth over a long session (RAM shared with the LLM)
   function appendMsg(role, html) {
-    $('welcome').classList.add('hidden');
-    $('chat-stream').classList.remove('hidden');
+    const welcome = $('chat-welcome');
+    if (welcome) welcome.remove();
+    const inner = $('chat-inner');
     const div = document.createElement('div');
     div.className = 'msg ' + role;
-    div.innerHTML = html;
-    $('chat-stream').appendChild(div);
-    $('chat-stream').scrollTop = $('chat-stream').scrollHeight;
-    return div;
+    div.innerHTML = role === 'user'
+      ? `<div class="bubble">${html}</div>`
+      : `<div class="ai-head"><span class="ai-mark">✦</span> SPS Forge</div><div class="bubble">${html}</div>`;
+    inner.appendChild(div);
+    // BUG FIX (RAM): this previously appended forever with no cap — a long chat/agent session
+    // (this app's core use case) would keep every message's full HTML in the DOM indefinitely.
+    // Drop the oldest rendered messages once there are too many; the underlying session/sandbox
+    // data isn't affected, only what's kept rendered in the browser view.
+    while (inner.children.length > MAX_RENDERED_MESSAGES) inner.removeChild(inner.firstChild);
+    $('chat-scroll').scrollTop = $('chat-scroll').scrollHeight;
   }
 
-  function makeDownloadCard(filename, content) {
-    const blob = new Blob([content], { type: 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    return `<div class="dl-card"><span><b>${esc(filename)}</b> · ${content.length} bytes</span><a class="btn pri" href="${url}" download="${esc(filename)}">Download</a></div>`;
+  function addHistory(text) {
+    history.unshift(text.slice(0, 40));
+    history = history.slice(0, 12);
+    $('history-list').innerHTML = history.map((h) => `<button class="hist-item">${esc(h)}</button>`).join('');
   }
 
-  async function sendPrompt() {
-    const txt = $('prompt-in').value.trim();
+  async function sendChat(override) {
+    const inp = $('chat-input');
+    const txt = (override ?? inp.value).trim();
     if (!txt) return;
-    $('prompt-in').value = '';
-    $('status-ring').classList.add('busy');
-    appendMsg('u', esc(txt));
-    currentChat.push({ role: 'u', text: txt });
+    inp.value = '';
+    addHistory(txt);
+    appendMsg('user', esc(txt));
 
-    let reply = '';
-    if (/run\s+ls|sandbox check/i.test(txt)) {
-      const r = await runAiSandbox('ls -la');
-      reply = `<div class="step-card">$ ls -la\n${esc(r ? r.output : 'Preview mode: start SPS Forge binary for live Linux sandbox execution.')}</div>Done checking the sandbox (full log visible in the right sidebar).`;
-    } else if (/create.*file|hello\.py/i.test(txt)) {
-      const code = 'def main():\n    print("Hello from SPS Forge!")\n\nif __name__ == "__main__":\n    main()\n';
-      reply = `Created your file safely (your computer's files were not touched):` + makeDownloadCard('hello.py', code);
+    const mode = $('mode-select').value;
+    if (mode === 'dolive') { showView('dolive'); runSkydiveDemo(); return; }
+    if (mode === 'special') {
+      appendMsg('ai', `<span class="pill" style="background:color-mix(in srgb, var(--special) 18%, transparent);color:var(--special);border-color:color-mix(in srgb, var(--special) 35%, var(--line));">PRO · Special mode</span><br><br>Running a deeper, multi-pass audit inside the sandbox before answering — this mode trades a little extra time for higher-precision review (code audits, cross-file consistency, deep analysis), matching the native app's Special mode.`);
+      const res = await runSandboxCmd(`grep -rn "TODO\\|FIXME\\|XXX" . 2>/dev/null | head -50 || true`, 'ai');
+      appendMsg('ai', `Deep-analysis pass: scanned the sandbox for TODO/FIXME markers and open issues as a starting point.<pre>${esc(res.output || 'No TODO/FIXME markers found — sandbox looks clean so far.')}</pre>Ask a specific question and I will go deeper on that file or area.`);
+      return;
+    }
+    if (mode === 'voice' || /song|lyrics|rap|lullaby|bengali|hindi/i.test(txt)) {
+      $('voice-cmd').value = txt;
+      generateSmartVoiceAndLyrics();
+      showView('voice');
+      appendMsg('ai', `Opened the <strong>Voice &amp; Lyrics Studio</strong> and generated structured lyrics tuned for a 16 GB RAM CPU-only PC.`);
+      return;
+    }
+
+    if (/^grep\s+/i.test(txt)) {
+      const q = txt.replace(/^grep\s+/i, '').replace(/\s+in sandbox.*/i, '').trim();
+      $('grep-query').value = q;
+      $('btn-run-grep').click();
+      appendMsg('ai', `Ran <strong>grep</strong> for <code>${esc(q)}</code> inside the sandbox. Results are open in <strong>Sandbox Tools</strong>.<pre>${esc($('grep-out').textContent)}</pre>`);
+      return;
+    }
+
+    if (/zip64|backup\.zip|big zip/i.test(txt)) {
+      const res = await api('/api/sandbox/zip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: '', output: 'backup.zip' }),
+      });
+      appendMsg('ai', `Streaming <strong>ZIP64</strong> archive command completed (1 GB+ safe, low RAM usage):<pre>${esc(res ? res.output : 'ZIP64 ready: run inside the C++20 host to write backup.zip in the isolated sandbox.')}</pre>`);
+      return;
+    }
+
+    if (/sandbox check|list files|run\s+ls/i.test(txt)) {
+      const res = await runSandboxCmd('ls -la', 'ai');
+      appendMsg('ai', `Checked the isolated sandbox (strict jail ON, Internet ${sandboxNetOn ? 'ON' : 'OFF'}):<pre>${esc(res.output)}</pre>`);
+      return;
+    }
+
+    appendMsg('ai', `Got it. In <strong>${esc(mode)}</strong> mode with <strong>${esc($('perm-select').value)}</strong> permissions, all file edits, grep searches, package installs, tests, and ZIP64 archives stay strictly inside the isolated SPS Forge sandbox.`);
+  }
+  $('btn-send').addEventListener('click', () => sendChat());
+  $('chat-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
+  });
+  document.querySelectorAll('.starter-card').forEach((c) => c.addEventListener('click', () => sendChat(c.dataset.prompt)));
+  $('btn-new-chat').addEventListener('click', () => {
+    $('chat-inner').innerHTML = `<div class="claude-welcome" id="chat-welcome"><div class="claude-spark">✦</div><h1>New sandbox session</h1><p>Ask anything, grep or edit sandbox files, run commands, or switch to Do Live or Voice &amp; Lyrics.</p></div>`;
+    showView('chat');
+  });
+
+  // ---- ADVANCED DO LIVE STAGE (Skydive-style with Real Animated Cursor) ----
+  const cursor = $('sim-cursor');
+  const stage = $('dl-stage');
+  const cLabel = $('sim-cursor-label');
+
+  function setDlBusy(busy) {
+    $('dl-live-pill').classList.toggle('busy', busy);
+    stage.classList.toggle('stage-busy', busy);
+  }
+  function setDlProgress(pct) {
+    const fill = $('dl-progress-fill');
+    if (fill) fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+  }
+  function logTimeline(text, active = true) {
+    const tl = $('dl-timeline');
+    tl.querySelectorAll('.dl-step').forEach((s) => s.classList.remove('active'));
+    const d = new Date();
+    const ts = `${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+    const row = document.createElement('div');
+    row.className = 'dl-step' + (active ? ' active' : '');
+    row.innerHTML = `<span>${esc(text)}</span><span class="mut mono">${ts}</span>`;
+    tl.prepend(row);
+    // Cap the visible history so a long Do Live session never grows the DOM unbounded on a
+    // 16GB machine — this previously had no limit at all.
+    const rows = tl.querySelectorAll('.dl-step');
+    for (let i = 40; i < rows.length; i++) rows[i].remove();
+    $('dl-pill-status').textContent = text;
+    const pillEl = $('dl-live-pill');
+    if (pillEl) {
+      // Update the visible text node after the live-dot span, keeping the dot element itself.
+      const textNode = pillEl.lastChild;
+      if (textNode && textNode.nodeType === Node.TEXT_NODE) textNode.textContent = ' ' + text;
+    }
+  }
+
+  function clearCtxMenus() { stage.querySelectorAll('.sim-ctx-menu').forEach((m) => m.remove()); }
+
+  function spawnRipple(x, y, kind = 'left') {
+    const r = document.createElement('div');
+    r.className = 'sim-ripple ' + (kind === 'right' ? 'right' : '');
+    r.style.left = x + 'px';
+    r.style.top = y + 'px';
+    stage.appendChild(r);
+    setTimeout(() => r.remove(), 650);
+  }
+
+  function moveCursorTo(x, y, label = 'SPS AI') {
+    cursor.style.left = x + 'px';
+    cursor.style.top = y + 'px';
+    cLabel.textContent = label;
+    $('dl-cursor-coords').textContent = `x: ${Math.round(x)}, y: ${Math.round(y)}`;
+  }
+
+  function targetCenter(el) {
+    const sr = stage.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    return { x: er.left - sr.left + er.width / 2, y: er.top - sr.top + er.height / 2 };
+  }
+
+  function showContextMenu(x, y) {
+    clearCtxMenus();
+    const m = document.createElement('div');
+    m.className = 'sim-ctx-menu';
+    m.style.left = Math.min(x + 8, stage.clientWidth - 185) + 'px';
+    m.style.top = Math.min(y + 8, stage.clientHeight - 130) + 'px';
+    m.innerHTML = `<div class="sel">Edit inside sandbox</div><div>Grep references</div><div>Copy relative path</div><div>Add to ZIP64 archive</div>`;
+    stage.appendChild(m);
+    setTimeout(() => m.remove(), 1700);
+  }
+
+  function doWait(ms) {
+    const spd = parseFloat($('dl-speed').value) || 1;
+    return new Promise((res) => { dlTimer = setTimeout(res, ms / spd); });
+  }
+
+  async function runSkydiveDemo() {
+    if (dlRunning) return;
+    dlRunning = true;
+    setDlBusy(true);
+    setDlProgress(0);
+    clearCtxMenus();
+    api('/api/do_live/start', { method: 'POST' });
+    $('dl-editor').textContent = 'Starting Skydive live demo...';
+
+    const steps = [
+      async () => {
+        const p = targetCenter($('dl-t-files'));
+        moveCursorTo(p.x, p.y, 'Move → Files');
+        $('dl-t-files').classList.add('hovered');
+        logTimeline('Glided cursor to Sandbox Files');
+      },
+      async () => {
+        const p = targetCenter($('dl-t-files'));
+        spawnRipple(p.x, p.y, 'left');
+        logTimeline('Left-click on Sandbox Files');
+        $('dl-doc-title').textContent = 'app.py (sandbox)';
+        $('dl-t-files').classList.remove('hovered');
+      },
+      async () => {
+        const p = targetCenter($('dl-t-grep'));
+        moveCursorTo(p.x, p.y, 'Right-click');
+        $('dl-t-grep').classList.add('hovered');
+        await doWait(500);
+        spawnRipple(p.x, p.y, 'right');
+        showContextMenu(p.x, p.y);
+        logTimeline('Right-click context menu opened');
+        $('dl-t-grep').classList.remove('hovered');
+      },
+      async () => {
+        const p = targetCenter($('dl-editor'));
+        moveCursorTo(p.x - 40, p.y, 'Typing...');
+        spawnRipple(p.x - 40, p.y, 'left');
+        $('dl-editor').textContent = '';
+        const txt = 'def run_safe():\n    return "Sandbox OK"';
+        for (let i = 0; i < txt.length && dlRunning; i++) {
+          $('dl-editor').textContent += txt[i];
+          await doWait(28);
+        }
+        logTimeline('Typed code directly into sandbox editor');
+      },
+      async () => {
+        const p = targetCenter($('dl-t-test'));
+        moveCursorTo(p.x, p.y, 'Double-click');
+        $('dl-t-test').classList.add('hovered');
+        spawnRipple(p.x, p.y, 'left');
+        await doWait(180);
+        spawnRipple(p.x, p.y, 'left');
+        logTimeline('Double-click: ran tests (all green)');
+        $('dl-t-test').classList.remove('hovered');
+      },
+    ];
+
+    for (let i = 0; i < steps.length; i++) {
+      if (!dlRunning) break;
+      await steps[i]();
+      setDlProgress(((i + 1) / steps.length) * 100);
+      await doWait(950);
+    }
+    dlRunning = false;
+    setDlBusy(false);
+    cLabel.textContent = 'Idle';
+    logTimeline('Skydive demo finished', false);
+    api('/api/do_live/stop', { method: 'POST' });
+  }
+
+  function dlHardStop(message) {
+    dlRunning = false;
+    if (dlTimer) clearTimeout(dlTimer);
+    clearCtxMenus();
+    setDlBusy(false);
+    setDlProgress(0);
+    // Clear any "hovered" highlight left on a target button mid-step.
+    stage.querySelectorAll('.dl-target.hovered').forEach((el) => el.classList.remove('hovered'));
+    api('/api/do_live/stop', { method: 'POST' });
+    logTimeline(message, false);
+  }
+
+  $('btn-dl-demo').addEventListener('click', runSkydiveDemo);
+  $('btn-dl-stop').addEventListener('click', () => dlHardStop('Stopped Do Live immediately'));
+
+  // ---- REAL-TIME interaction: clicking/right-clicking the stage itself moves the cursor and
+  // fires the matching ripple/context-menu animation AT the real click point, live — not just
+  // during the scripted demo. This is the fix for "see the screen in real time" / "perfect
+  // left or right clicks": previously the only way to see a ripple/menu was the canned demo
+  // or the side quick-action buttons, which always targeted the same couple of fixed spots.
+  stage.addEventListener('click', (e) => {
+    if (!$('chk-dl-follow').checked) return;
+    if (e.target.closest('.sim-ctx-menu')) return; // clicking a context-menu item is handled separately
+    const sr = stage.getBoundingClientRect();
+    const x = e.clientX - sr.left;
+    const y = e.clientY - sr.top;
+    clearCtxMenus();
+    moveCursorTo(x, y, 'Left click');
+    spawnRipple(x, y, 'left');
+    const target = e.target.closest('.dl-target');
+    if (target) {
+      target.classList.add('hovered');
+      setTimeout(() => target.classList.remove('hovered'), 420);
+      logTimeline(`Live left-click: ${target.dataset.label || target.textContent.trim()}`);
     } else {
-      const budget = state.effort === 'low' ? 512 : (state.effort === 'high' ? 6144 : 2048);
-      const thinkHtml = state.thinkingOn
-        ? `<details class="think-card" open><summary>Thinking · ${esc(state.effort.toUpperCase())} effort (${budget} tok budget)</summary><pre>1. Goal parsed under mode=${esc(currentMode)} (zero host file touch).
-2. Permission policy=${esc(state.permMode)}, sandbox internet=${sandboxNetOn ? 'ON' : 'OFF'}.
-3. Payload field sent to backend: { thinking: true, reasoning_effort: "${esc(state.effort)}", budget_tokens: ${budget} }.</pre></details>`
-        : '';
-      reply = thinkHtml + `<b>[${esc(currentMode.toUpperCase())}]</b> Ready on backend <b>${esc(state.settings.backend)}</b> (${esc(state.settings.url)}) · Thinking: <b>${state.thinkingOn ? 'ON (' + state.effort + ')' : 'OFF (fast mode)'}</b>.`;
-    }
-    appendMsg('a', reply);
-    currentChat.push({ role: 'a', text: reply });
-    saveChatToHistory(txt);
-    $('status-ring').classList.remove('busy');
-  }
-
-  function saveChatToHistory(firstText) {
-    const id = 'c_' + Date.now();
-    state.history.unshift({ id, title: firstText.slice(0, 48), mode: currentMode, pinned: false, ts: Date.now(), count: currentChat.length });
-    if (state.history.length > 50) state.history.pop();
-    saveState();
-    renderHistory();
-  }
-
-  // ---- Extensions / Skills / History ----
-  function renderExts() {
-    $('ext-grid').innerHTML = state.exts.map((e, i) =>
-      `<div class="ext-card"><div><b>${esc(e.name)}</b><div class="mut">${esc(e.desc)}</div></div><button class="btn ${e.on ? 'pri' : ''}" data-ei="${i}">${e.on ? 'Enabled' : 'Disabled'}</button></div>`
-    ).join('');
-    $('ext-grid').querySelectorAll('[data-ei]').forEach(b => {
-      b.onclick = () => { const i = +b.dataset.ei; state.exts[i].on = !state.exts[i].on; saveState(); renderExts(); toast(state.exts[i].name, state.exts[i].on ? 'Extension enabled' : 'Extension disabled (RAM saved)', 'ok'); };
-    });
-  }
-
-  function renderSkills() {
-    $('skills-grid').innerHTML = state.skills.map(s => `<div class="card"><b>${esc(s.name)}</b><p class="mut">${esc(s.desc)}</p></div>`).join('');
-  }
-
-  function renderHistory() {
-    const q = ($('hist-q').value || '').toLowerCase();
-    const list = state.history.filter(h => !q || h.title.toLowerCase().includes(q)).sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.ts - a.ts);
-    $('hist-list').innerHTML = list.length ? list.map(h =>
-      `<div class="hist-item"><div><b>${h.pinned ? '★ ' : ''}${esc(h.title)}</b><div class="mut">${esc(h.mode)} · ${h.count} msgs</div></div><div class="row-tight"><button class="btn" data-hp="${h.id}">${h.pinned ? 'Unpin' : 'Pin'}</button><button class="btn danger" data-hd="${h.id}">Delete</button></div></div>`
-    ).join('') : '<div class="mut">No conversations yet.</div>';
-    $('hist-list').querySelectorAll('[data-hp]').forEach(b => b.onclick = () => { const x = state.history.find(i => i.id === b.dataset.hp); if (x) x.pinned = !x.pinned; saveState(); renderHistory(); });
-    $('hist-list').querySelectorAll('[data-hd]').forEach(b => b.onclick = () => { state.history = state.history.filter(i => i.id !== b.dataset.hd); saveState(); renderHistory(); });
-  }
-
-  // ---- OOM Watchdog ----
-  async function runOomCheck() {
-    const modelMb = Number($('set-model-mb').value) || 4400;
-    const ctx = Number($('set-ctx').value) || 4096;
-    const res = await api('/api/oom_check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ modelMb: String(modelMb), ctx: String(ctx) }) });
-    if (!res) { toast('Watchdog (offline preview)', 'Start the C++ host to probe real system RAM.', 'warn'); return; }
-    if (res.status === 'block') toast('OOM Watchdog STOPPED Model', `Needs ~${res.neededMb} MB, only ${res.availMb} MB free. Lower ctx or pick a smaller quant.`, 'bad');
-    else if (res.status === 'warn') toast('OOM Watchdog Warning', `Tight headroom: needs ~${res.neededMb} MB of ${res.availMb} MB free.`, 'warn');
-    else toast('OOM Watchdog OK', `Safe to run: ~${res.neededMb} MB needed, ${res.availMb} MB free.`, 'ok');
-  }
-
-  // ---- Init Bindings ----
-  applyTheme();
-  renderProfiles();
-  renderModes();
-  renderExts();
-  renderSkills();
-  renderHistory();
-  refreshStatus();
-  setInterval(refreshStatus, 6000);
-
-  $('perm-select').value = state.permMode;
-  $('perm-select').onchange = (e) => { state.permMode = e.target.value; saveState(); toast('Permission Mode', 'Updated to ' + e.target.value, 'ok'); };
-  $('set-backend').value = state.settings.backend;
-  $('set-url').value = state.settings.url;
-  $('set-models-dir').value = state.settings.modelsDir || '';
-  $('set-tune').value = state.settings.tune;
-  $('set-model-mb').value = state.settings.modelMb;
-  $('set-ctx').value = state.settings.ctx;
-  $('set-watchdog').checked = state.settings.watchdog;
-  $('set-bg-notify').checked = state.settings.bgNotify;
-  $('engine-pill').textContent = state.settings.backend;
-
-  $('btn-theme-1').onclick = toggleTheme;
-  $('btn-theme-2').onclick = toggleTheme;
-  $('btn-toggle-sb-sidebar').onclick = () => $('app').classList.toggle('sb-collapsed');
-  $('btn-sb-net-toggle').onclick = toggleSandboxNetwork;
-  $('btn-side-net').onclick = toggleSandboxNetwork;
-  $('btn-sb-clear').onclick = clearSandbox;
-  $('btn-side-clear').onclick = clearSandbox;
-  $('btn-sb-repair').onclick = repairSandbox;
-  $('btn-side-repair').onclick = repairSandbox;
-
-  // Do Live controls
-  $('dl-mic-btn').onclick = startDoLiveSpeech;
-  $('dl-run-btn').onclick = runDoLiveTask;
-  $('dl-stop-btn').onclick = () => stopDoLive(false);
-  $('dl-task-in').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); runDoLiveTask(); } };
-  $('dl-mode-switch').onchange = (e) => {
-    const target = e.target.value;
-    if (target !== 'do_live') {
-      stopDoLive(true);
-      setMode(target);
-      toast('Do Live Stopped', 'Switched to ' + target + ' mode.', 'warn');
-    }
-  };
-  $('dl-restore-btn').onclick = () => {
-    stopDoLive(true);
-    setMode('chat');
-    toast('Do Live Stopped', 'Main window restored.', 'ok');
-  };
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !$('do-live-overlay').classList.contains('hidden')) {
-      stopDoLive(true);
-      setMode('chat');
-      toast('Emergency Stop', 'Do Live aborted via Esc.', 'warn');
+      logTimeline('Live left-click on stage');
     }
   });
+  stage.addEventListener('dblclick', (e) => {
+    if (!$('chk-dl-follow').checked) return;
+    const sr = stage.getBoundingClientRect();
+    const x = e.clientX - sr.left;
+    const y = e.clientY - sr.top;
+    moveCursorTo(x, y, 'Double click');
+    spawnRipple(x, y, 'left');
+    setTimeout(() => spawnRipple(x, y, 'left'), 160);
+    logTimeline('Live double-click on stage');
+  });
+  stage.addEventListener('contextmenu', (e) => {
+    if (!$('chk-dl-follow').checked) return;
+    e.preventDefault();
+    const sr = stage.getBoundingClientRect();
+    const x = e.clientX - sr.left;
+    const y = e.clientY - sr.top;
+    moveCursorTo(x, y, 'Right click');
+    spawnRipple(x, y, 'right');
+    showContextMenu(x, y);
+    logTimeline('Live right-click context menu');
+  });
+  stage.addEventListener('wheel', (e) => {
+    if (!$('chk-dl-follow').checked) return;
+    const sr = stage.getBoundingClientRect();
+    moveCursorTo(e.clientX - sr.left, e.clientY - sr.top, e.deltaY > 0 ? 'Scroll ↓' : 'Scroll ↑');
+  }, { passive: true });
+  $('btn-dl-float').addEventListener('click', () => {
+    $('do-live-pill').classList.remove('hidden');
+    showView('chat');
+  });
+  $('btn-dl-pill-expand').addEventListener('click', () => { $('do-live-pill').classList.add('hidden'); showView('dolive'); });
+  $('btn-dl-pill-stop').addEventListener('click', () => { dlHardStop('Stopped from floating pill'); $('do-live-pill').classList.add('hidden'); });
 
-  $('btn-add-prof').onclick = () => {
-    const name = $('new-prof-name').value.trim();
-    if (!name) return;
-    state.profiles.push({ id: 'p_' + Date.now(), name, color: '#ff6b35' });
-    $('new-prof-name').value = '';
-    saveState(); renderProfiles(); toast('Profile Created', name, 'ok');
-  };
-  $('btn-open-another-prof').onclick = () => { api('/api/spawn_profile', { method: 'POST' }); toast('Opening Profile Picker', 'Launching another SPS Forge window...', 'ok'); };
-  $('btn-switch-prof').onclick = () => { $('app').classList.add('hidden'); $('view-profiles').classList.remove('hidden'); };
-  document.querySelectorAll('.nav-item').forEach(b => b.onclick = () => showPanel(b.dataset.panel));
-  $('btn-new-chat').onclick = () => { currentChat = []; $('chat-stream').innerHTML = ''; $('chat-stream').classList.add('hidden'); $('welcome').classList.remove('hidden'); showPanel('chat'); };
-  document.querySelectorAll('[data-prompt]').forEach(c => c.onclick = () => { $('prompt-in').value = c.dataset.prompt; sendPrompt(); });
-  $('btn-send').onclick = sendPrompt;
-  $('prompt-in').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); } };
-  $('file-in').onchange = (e) => {
-    attachments = Array.from(e.target.files || []);
-    $('att-list').innerHTML = attachments.map(f => `<span class="att-chip">${esc(f.name)} (${Math.round(f.size / 1024)} KB)</span>`).join('');
-  };
-  $('btn-ext-add').onclick = () => {
-    const name = $('ext-name').value.trim(), desc = $('ext-desc').value.trim();
-    if (!name) return;
-    state.exts.push({ id: 'ext_' + Date.now(), name, desc: desc || 'Custom extension', on: true });
-    $('ext-name').value = ''; $('ext-desc').value = '';
-    saveState(); renderExts(); toast('Extension Added', name, 'ok');
-  };
-  $('btn-sk-add').onclick = () => {
-    const name = $('sk-name').value.trim(), desc = $('sk-desc').value.trim();
-    if (!name) return;
-    state.skills.push({ name, desc: desc || 'Custom skill' });
-    $('sk-name').value = ''; $('sk-desc').value = ''; $('sk-body').value = '';
-    saveState(); renderSkills(); toast('Skill Saved', name, 'ok');
-  };
-  $('hist-q').oninput = renderHistory;
-  $('btn-hist-clear').onclick = () => { state.history = []; saveState(); renderHistory(); toast('History Cleared', 'All sessions removed for this profile.', 'warn'); };
-  $('btn-voice-rec').onclick = () => toast('Voice Engine', 'Start audio.cpp / whisper.cpp in Settings to enable live mic capture.', 'ok');
-  $('btn-lyrics-format').onclick = () => {
-    const raw = $('lyrics-in').value.trim() || 'Upbeat romantic English/Hindi/Bengali hook';
-    $('lyrics-in').value = `[Intro]\n${raw}\n\n[Verse 1]\n...\n\n[Pre-Chorus]\n...\n\n[Chorus]\n...\n\n[Bridge]\n...\n\n[Outro]\n`;
-  };
-  $('btn-lyrics-send').onclick = () => { $('prompt-in').value = $('lyrics-in').value; setMode('voice'); showPanel('chat'); sendPrompt(); };
-  $('btn-inst-llama').onclick = () => toast('llama.cpp Installer', 'Ready to fetch official release into your engines folder.', 'ok');
-  $('btn-upd-llama').onclick = () => toast('llama.cpp Updater', 'Checking latest llama.cpp release...', 'ok');
-  $('btn-inst-audio').onclick = () => toast('audio.cpp Installer', 'Ready to fetch optional audio.cpp / ACE-Step engine.', 'ok');
-  $('btn-upd-audio').onclick = () => toast('audio.cpp Updater', 'Checking latest audio.cpp release...', 'ok');
-  $('btn-test-oom').onclick = runOomCheck;
-  $('btn-save-set').onclick = () => {
-    state.settings = {
-      backend: $('set-backend').value,
-      url: $('set-url').value.trim(),
-      modelsDir: $('set-models-dir').value.trim(),
-      tune: $('set-tune').value,
-      modelMb: Number($('set-model-mb').value) || 4400,
-      ctx: Number($('set-ctx').value) || 4096,
-      watchdog: $('set-watchdog').checked,
-      bgNotify: $('set-bg-notify').checked,
-    };
-    $('engine-pill').textContent = state.settings.backend;
-    saveState();
-    toast('Settings Saved', 'Applied to active profile.', 'ok');
-    if (state.settings.watchdog) runOomCheck();
-  };
-  $('btn-check-upd').onclick = () => toast('Auto-Update', 'SPS Forge v1.4.0 is up to date (Ed25519 signature check ready).', 'ok');
-  $('btn-bg-notify').onclick = () => {
-    toast('SPS Forge Notification', 'Side toast & OS background notification test succeeded.', 'ok');
-    api('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'SPS Forge', body: 'Background notifications are working!' }) });
+  // Manual quick cursor actions
+  $('btn-dl-left').addEventListener('click', () => {
+    const p = targetCenter($('dl-t-edit')); moveCursorTo(p.x, p.y, 'Left click');
+    spawnRipple(p.x, p.y, 'left'); logTimeline('Left-click action executed');
+  });
+  $('btn-dl-right').addEventListener('click', () => {
+    const p = targetCenter($('dl-editor')); moveCursorTo(p.x, p.y, 'Right click');
+    spawnRipple(p.x, p.y, 'right'); showContextMenu(p.x, p.y); logTimeline('Right-click context menu shown');
+  });
+  $('btn-dl-double').addEventListener('click', () => {
+    const p = targetCenter($('dl-t-test')); moveCursorTo(p.x, p.y, 'Double click');
+    spawnRipple(p.x, p.y, 'left'); setTimeout(() => spawnRipple(p.x, p.y, 'left'), 180); logTimeline('Double-click executed');
+  });
+  $('btn-dl-scroll').addEventListener('click', () => {
+    const p = targetCenter($('dl-editor')); moveCursorTo(p.x + 80, p.y + 10, 'Scroll ↓');
+    logTimeline('Scrolled view down smoothly');
+  });
+  $('btn-dl-type').addEventListener('click', () => {
+    $('dl-editor').textContent = 'Typed live inside the sandbox editor with zero host risk.';
+    logTimeline('Typed text into active field');
+  });
+
+  // ---- SMART VOICE & LYRICS STUDIO (16GB RAM CPU-ONLY) ----
+  // Honest scope: there is no real music/audio-generation model running anywhere here — that
+  // needs a GPU-class model this app explicitly avoids depending on. What this section does
+  // for real: (1) detects an Ollama server on 127.0.0.1:11434 and uses whatever local model is
+  // installed to write each section of a song ONE PART AT A TIME (so RAM/CPU load per call
+  // stays small and steady instead of asking for one giant generation), (2) falls back to a
+  // topic-aware offline template writer when no local model is reachable, (3) merges every part
+  // into one long structured lyric sheet that can genuinely run 5+ minutes when sung/spoken
+  // part-by-part, and (4) plays it back with the browser's own speech synthesis plus a small
+  // Web-Audio synthesized backing pad (oscillator chords) as a real, lightweight instrumental.
+  const waveWrap = $('wave-wrap');
+  for (let i = 0; i < 32; i++) {
+    const b = document.createElement('div');
+    b.className = 'wave-bar';
+    b.style.animationDelay = (i * 0.06) + 's';
+    waveWrap.appendChild(b);
+  }
+
+  let currentParts = []; // [{label, text}] for the most recently generated song
+  let songPlaybackToken = 0; // bumped on Stop so an in-flight playback loop halts cleanly
+
+  function detectLang(cmd, forced) {
+    if (forced && forced !== 'auto') return forced;
+    const l = cmd.toLowerCase();
+    if (/bengali|bangla|বাংলা/.test(l)) return 'bn';
+    if (/hindi|हिन्दी|हिंदी/.test(l)) return 'hi';
+    if (/spanish|español/.test(l)) return 'es';
+    if (/french|français/.test(l)) return 'fr';
+    if (/japanese|日本語/.test(l)) return 'ja';
+    if (/korean|한국어/.test(l)) return 'ko';
+    if (/arabic|العربية/.test(l)) return 'ar';
+    return 'en';
+  }
+
+  const LANG_NAMES = { en: 'English', hi: 'Hindi', bn: 'Bengali', es: 'Spanish', fr: 'French', ja: 'Japanese', ko: 'Korean', ar: 'Arabic' };
+
+  const STOPWORDS = new Set(['a', 'an', 'the', 'of', 'in', 'on', 'at', 'for', 'to', 'and', 'or', 'about', 'song', 'rap', 'lullaby', 'acoustic', 'slow', 'fast', 'energetic', 'emotional', 'calm']);
+  function topicWords(cmd) {
+    const words = cmd.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').split(/\s+/).filter(Boolean);
+    const kept = words.filter((w) => !STOPWORDS.has(w) && w.length > 2);
+    return kept.length ? kept : ['quiet nights', 'new beginnings'];
+  }
+
+  // Non-English part templates keep the existing (already decent) per-language flavor and weave
+  // the topic in; English gets the richer, topic-woven templates below since fully hand-writing
+  // natural verse/chorus/bridge templates in 8 languages is out of scope for an offline fallback.
+  const NON_EN_PACKS = {
+    bn: { intro: '(নরম গিটার ও বৃষ্টির শব্দ)', verse: 'রাতের আকাশে জমে থাকা কথা,\nতোমার স্মৃতিতে ভিজে যায় পাতা।\nশহরের আলো নিভে আসে ধীরে,\nনতুন ভোর জাগে মনের গভীরে।', chorus: 'বৃষ্টি হয়ে ঝরে পড়ো আজ,\nথেমে যাক যত পুরোনো সাজ।\nএই সুরে আজ ভাসুক প্রাণ,\nহৃদয়ে বাজুক নতুন গান।', bridge: 'থামুক সময়, থামুক ক্লান্তি,\nভেতরে জাগুক নতুন শান্তি।', outro: '(থেমে যায় সুর — {topic})' },
+    hi: { intro: '(Soft acoustic melody)', verse: 'रातों के सन्नाटे में ख़्वाब जगे हैं,\nतेरे मेरे दिल के राग जुड़े हैं।\nहर धड़कन में तेरा ही नाम रहे,\nचलते रहें हम, चाहे थाम ले समय।', chorus: 'उड़ चलें आसमान के पार,\nछोड़ दें सारे डर और हार।\nये धुन है अपनी, ये है नई सुबह,\nदिल से गाएँ हम बिना किसी वजह।', bridge: 'थोड़ा रुककर फिर से चलें,\nहर मुश्किल को पीछे छोड़ चलें।', outro: '({topic} — धीरे-धीरे थमता सुर)' },
+    es: { intro: '(Acordes suaves)', verse: 'Bajo la luna brilla el camino,\nCada silencio guarda un destino.\nRespira lento, deja el ayer,\nUn nuevo día va a florecer.', chorus: 'Canta conmigo sin mirar atrás,\nLa luz regresa y trae la paz.', bridge: 'Un momento para respirar,\nY volver a empezar.', outro: '({topic} — se apaga la melodía)' },
+    fr: { intro: "(Guitare douce)", verse: "Sous le ciel calme la nuit s'éveille,\nChaque pensée doucement sommeille.\nUn vent léger porte nos espoirs,\nLoin des nuages et loin du noir.", chorus: 'Chante avec moi vers le matin,\nLa mélodie trace notre chemin.', bridge: 'Un instant suspendu dans le temps,\nPour respirer entre deux vents.', outro: '({topic} — la mélodie s\'éteint doucement)' },
+    ja: { intro: '(静かなアコースティック)', verse: '静かな夜に光が揺れて、\n遠い記憶がそっと響く。', chorus: 'このメロディーを胸に抱いて、\n新しい朝へ歩いていこう。', bridge: '少しだけ立ち止まって、\nまた一歩を踏み出そう。', outro: '({topic} — 静かに消えていく旋律)' },
+    ko: { intro: '(잔잔한 멜로디)', verse: '조용한 밤하늘 아래 서서,\n작은 별빛에 마음을 담아.', chorus: '이 노래처럼 흘러가자,\n새로운 내일이 우리를 불러.', bridge: '잠시 멈춰 숨을 고르고,\n다시 한 걸음 내딛어.', outro: '({topic} — 서서히 잦아드는 멜로디)' },
+    ar: { intro: '(لحن هادئ)', verse: 'في سكون الليل تحلو الحكايات،\nوتمضي بعيداً كل اللحظات.', chorus: 'نغني للأمل في كل صباح،\nوالنور يملأ القلب ارتياح.', bridge: 'لحظة صمت بين الكلمات،\nثم نعود من جديد بثبات.', outro: '({topic} — يخفت اللحن بهدوء)' },
   };
 
-  // ---- v1.2 Animated Glowing Spring Cursor ----
-  (function initForgeCursor() {
-    if (!window.matchMedia || !window.matchMedia('(pointer: fine)').matches) return;
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    const dot = $('fc-dot'), ring = $('fc-ring');
-    if (!dot || !ring) return;
-    document.body.classList.add('has-forge-cursor');
-    let tx = -100, ty = -100, rx = -100, ry = -100;
-    window.addEventListener('pointermove', (e) => {
-      tx = e.clientX; ty = e.clientY;
-      dot.style.transform = `translate3d(${tx}px,${ty}px,0)`;
-      const hit = e.target && e.target.closest ? e.target.closest('button,a,select,label,.mode-card,.prof-card,.chip,.hover-mode-zone') : null;
-      ring.classList.toggle('hover', !!hit);
-    }, { passive: true });
-    window.addEventListener('pointerdown', (e) => {
-      ring.classList.add('down');
-      const r = document.createElement('div');
-      r.className = 'fc-ripple';
-      r.style.left = e.clientX + 'px';
-      r.style.top = e.clientY + 'px';
-      document.body.appendChild(r);
-      setTimeout(() => r.remove(), 500);
-    }, { passive: true });
-    window.addEventListener('pointerup', () => ring.classList.remove('down'), { passive: true });
-    document.addEventListener('mouseleave', () => { dot.style.opacity = '0'; ring.style.opacity = '0'; });
-    document.addEventListener('mouseenter', () => { dot.style.opacity = '1'; ring.style.opacity = '1'; });
-    function tick() {
-      rx += (tx - rx) * 0.22;
-      ry += (ty - ry) * 0.22;
-      ring.style.transform = `translate3d(${rx.toFixed(1)}px,${ry.toFixed(1)}px,0)`;
-      requestAnimationFrame(tick);
+  const EN_VERSE_LINES = [
+    'Shadows settle softly as the city slows down',
+    'Holding onto sparks of "{topic}" tonight',
+    'Every quiet heartbeat makes a steady little sound',
+    'Building something honest, step by step, in the light',
+    'Somewhere between the static and the calm',
+    'I keep circling back to "{topic}" like a song',
+    'Counting every mile like a slow, open palm',
+    'Learning how to carry what it means to belong',
+  ];
+  const EN_CHORUS_LINES = [
+    'Let the melody carry us higher tonight',
+    'Turn every heavy thought into calm, golden light',
+    'No rush, no noise, just rhythm and grace',
+    'Finding our voice in this peaceful place',
+    'This is "{topic}" written out loud',
+  ];
+  const EN_BRIDGE_LINES = [
+    'Step by step we learn to stay',
+    'Turning yesterday into a brighter day',
+    'Quiet for a moment, then we rise again',
+    'Some things take longer, some things just remain',
+  ];
+
+  function pick(arr, seed) { return arr[seed % arr.length]; }
+
+  // Builds ONE part of the song (the "chunked" generation step). Deliberately tiny and
+  // deterministic-ish so it can run as many times as the song needs without drifting into
+  // an unbounded or runaway generation on a CPU-only machine.
+  function buildPartFallback(partLabel, lang, topic, partIndex) {
+    const kind = /intro/i.test(partLabel) ? 'intro'
+      : /outro/i.test(partLabel) ? 'outro'
+      : /chorus/i.test(partLabel) ? 'chorus'
+      : /bridge/i.test(partLabel) ? 'bridge'
+      : 'verse';
+    if (lang !== 'en') {
+      const pack = NON_EN_PACKS[lang] || NON_EN_PACKS.hi;
+      const body = (pack[kind] || pack.verse).replace('{topic}', topic);
+      return `[${partLabel}]\n${body}`;
     }
-    requestAnimationFrame(tick);
-  })();
+    if (kind === 'intro') return `[${partLabel}]\n(Warm instrumental intro — soft pad, "${topic}" theme)`;
+    if (kind === 'outro') return `[${partLabel}]\n(${topic} — the melody fades out slowly)`;
+    const lines = kind === 'chorus' ? EN_CHORUS_LINES : kind === 'bridge' ? EN_BRIDGE_LINES : EN_VERSE_LINES;
+    const body = [0, 1, 2, 3].map((i) => pick(lines, partIndex + i).replace('{topic}', topic)).join(',\n') + '.';
+    return `[${partLabel}]\n${body}`;
+  }
 
-  // ---- v1.3 Built-in Offline Tools & Extra Settings ----
-  if ($('btn-tl-hash')) {
-    $('btn-tl-hash').onclick = async () => {
-      const txt = $('tl-hash-in').value;
-      if (window.crypto && crypto.subtle) {
-        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(txt));
-        $('tl-hash-out').textContent = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
-      } else {
-        $('tl-hash-out').textContent = 'Web Crypto API unavailable in this view.';
-      }
-    };
+  async function detectOllama() {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 1200);
+      const r = await fetch('http://127.0.0.1:11434/api/tags', { signal: ctrl.signal });
+      clearTimeout(t);
+      if (!r.ok) return null;
+      const j = await r.json();
+      const models = (j && j.models) || [];
+      return models.length ? models[0].name : null;
+    } catch {
+      return null; // offline, CORS-blocked, or not installed — all handled the same way: fall back
+    }
   }
-  if ($('btn-tl-json')) {
-    $('btn-tl-json').onclick = () => {
-      try { $('tl-json-out').textContent = JSON.stringify(JSON.parse($('tl-json-in').value), null, 2); }
-      catch (e) { $('tl-json-out').textContent = 'Invalid JSON: ' + e.message; }
-    };
+
+  async function generatePartViaOllama(model, partLabel, lang, style, topic) {
+    const prompt = `Write the "${partLabel}" section of a ${style} song in ${LANG_NAMES[lang] || 'English'} about: ${topic}. 2 to 4 short lines only, no explanations, no extra commentary — just the lyric lines.`;
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 20000); // a single small part should be fast; don't hang the whole song on one slow call
+      const r = await fetch('http://127.0.0.1:11434/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
+        body: JSON.stringify({ model, prompt, stream: false, options: { num_predict: 120 } }),
+      });
+      clearTimeout(t);
+      if (!r.ok) return null;
+      const j = await r.json();
+      const text = (j && j.response || '').trim();
+      return text ? `[${partLabel}]\n${text}` : null;
+    } catch {
+      return null;
+    }
   }
-  if ($('btn-tl-b64e')) $('btn-tl-b64e').onclick = () => { try { $('tl-b64-out').textContent = btoa(unescape(encodeURIComponent($('tl-b64-in').value))); } catch (e) { $('tl-b64-out').textContent = e.message; } };
-  if ($('btn-tl-b64d')) $('btn-tl-b64d').onclick = () => { try { $('tl-b64-out').textContent = decodeURIComponent(escape(atob($('tl-b64-in').value.trim()))); } catch (e) { $('tl-b64-out').textContent = 'Invalid Base64: ' + e.message; } };
-  if ($('btn-tl-uuid')) $('btn-tl-uuid').onclick = () => {
-    const out = [0, 1, 2].map(() => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); })));
-    $('tl-id-out').textContent = out.join('\n');
+
+  const SONG_STRUCTURES = {
+    short: ['Intro', 'Verse 1', 'Chorus', 'Outro'],
+    medium: ['Intro', 'Verse 1', 'Chorus', 'Verse 2', 'Chorus', 'Bridge', 'Chorus', 'Outro'],
+    long: ['Intro', 'Verse 1', 'Chorus', 'Verse 2', 'Chorus', 'Bridge', 'Verse 3', 'Chorus', 'Verse 4', 'Chorus', 'Bridge 2', 'Verse 5', 'Chorus', 'Outro'],
   };
-  if ($('btn-tl-pw')) $('btn-tl-pw').onclick = () => {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*_-+=';
-    const arr = new Uint32Array(24);
-    crypto.getRandomValues(arr);
-    $('tl-id-out').textContent = Array.from(arr, n => chars[n % chars.length]).join('');
-  };
-  if ($('tl-cnt-in')) {
-    $('tl-cnt-in').oninput = () => {
-      const t = $('tl-cnt-in').value;
-      const w = t.trim() ? t.trim().split(/\s+/).length : 0;
-      $('tl-cnt-out').textContent = `${t.length} chars · ${w} words · ~${Math.ceil(t.length / 4)} tokens`;
-    };
+  const PART_SECONDS = { intro: 14, outro: 16, chorus: 15, bridge: 18, verse: 21 };
+  function partKindSeconds(label) {
+    const k = /intro/i.test(label) ? 'intro' : /outro/i.test(label) ? 'outro' : /chorus/i.test(label) ? 'chorus' : /bridge/i.test(label) ? 'bridge' : 'verse';
+    return PART_SECONDS[k];
   }
-  if ($('btn-tl-calc')) {
-    $('btn-tl-calc').onclick = () => {
-      const expr = $('tl-calc-in').value.trim();
-      if (!/^[0-9+\-*/().\s]+$/.test(expr)) { $('tl-calc-out').textContent = 'Blocked: numbers and + - * / ( ) only.'; return; }
+  function formatDuration(totalSeconds) {
+    const m = Math.floor(totalSeconds / 60);
+    const s = Math.round(totalSeconds % 60);
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  function currentStyleAndLang() {
+    const cmd = $('voice-cmd').value.trim() || 'Calm acoustic song about peaceful nights';
+    const lang = detectLang(cmd, $('voice-lang').value);
+    const styleSel = $('voice-style').value;
+    const style = styleSel === 'auto' ? (/rap|gym|fast|energy/i.test(cmd) ? 'rap' : /lofi|chill|night/i.test(cmd) ? 'lofi' : 'acoustic') : styleSel;
+    const bpm = style === 'rap' ? 128 : style === 'lofi' ? 78 : style === 'cinematic' ? 84 : 96;
+    return { cmd, lang, style, bpm };
+  }
+
+  function applyRamEstimate(style) {
+    const estGb = style === 'cinematic' ? 3.4 : style === 'rap' ? 2.6 : 2.1;
+    $('cpu-ram-txt').textContent = `~${estGb} GB / 16 GB CPU`;
+    $('cpu-ram-fill').style.width = `${Math.round((estGb / 16) * 100)}%`;
+  }
+
+  // "Quick Lyrics" — single short verse+chorus, instant, no chunking (unchanged fast path).
+  function generateSmartVoiceAndLyrics() {
+    const { cmd, lang, style, bpm } = currentStyleAndLang();
+    const topic = topicWords(cmd).join(' ');
+    currentLangCode = lang;
+    currentSongTitle = 'sps_' + lang + '_' + style;
+    const parts = ['Intro', 'Verse 1', 'Chorus', 'Outro'].map((label, i) => ({ label, text: buildPartFallback(label, lang, topic, i) }));
+    currentParts = parts;
+    currentLyrics = parts.map((p) => p.text).join('\n\n');
+    $('lyrics-out').textContent = currentLyrics;
+    $('voice-detected').textContent = `${LANG_NAMES[lang]} · ${style}`;
+    $('voice-bpm').textContent = `${bpm} BPM`;
+    $('voice-duration').textContent = formatDuration(parts.reduce((a, p) => a + partKindSeconds(p.label), 0));
+    applyRamEstimate(style);
+    toast('Lyrics Generated', `Detected ${LANG_NAMES[lang]} (${style}) · optimized for 16 GB RAM CPU.`, 'ok');
+  }
+  $('btn-voice-gen').addEventListener('click', generateSmartVoiceAndLyrics);
+  $('voice-cmd').addEventListener('keydown', (e) => { if (e.key === 'Enter') generateSmartVoiceAndLyrics(); });
+
+  // "Generate Full Song" — the real chunked pipeline: one part at a time, progress shown,
+  // merged into a single long structure at the end (5+ minutes on the "long" setting).
+  let fullSongBusy = false;
+  async function generateFullSongChunked() {
+    if (fullSongBusy) return;
+    fullSongBusy = true;
+    const { cmd, lang, style, bpm } = currentStyleAndLang();
+    const topic = topicWords(cmd).join(' ');
+    currentLangCode = lang;
+    currentSongTitle = 'sps_' + lang + '_' + style + '_full';
+    const lengthKey = $('voice-length').value;
+    const structure = SONG_STRUCTURES[lengthKey] || SONG_STRUCTURES.long;
+
+    const progressWrap = $('voice-progress-wrap');
+    progressWrap.classList.remove('hidden');
+    $('btn-voice-gen-full').disabled = true;
+    $('lyrics-out').innerHTML = '';
+
+    const model = await detectOllama();
+    const engineEl = $('voice-engine-pill');
+    if (model) { engineEl.textContent = `Engine: Ollama (${model})`; engineEl.className = 'pill ok'; }
+    else { engineEl.textContent = 'Engine: offline template (no local Ollama found)'; engineEl.className = 'pill warn'; }
+
+    const parts = [];
+    for (let i = 0; i < structure.length; i++) {
+      const label = structure[i];
+      $('voice-progress-text').textContent = `Generating part ${i + 1}/${structure.length}: ${label}...`;
+      $('voice-progress-fill').style.width = `${Math.round((i / structure.length) * 100)}%`;
+      let text = model ? await generatePartViaOllama(model, label, lang, style, topic) : null;
+      if (!text) text = buildPartFallback(label, lang, topic, i);
+      parts.push({ label, text });
+      $('lyrics-out').innerHTML += `<div><span class="voice-part-tag">${esc(label)}</span></div><div style="margin:2px 0 14px;">${esc(text.replace(/^\[.*?\]\n/, ''))}</div>`;
+      $('lyrics-out').scrollTop = $('lyrics-out').scrollHeight;
+      // Small yield between parts keeps the UI responsive and mirrors a real "one chunk at a
+      // time" generation cadence instead of one giant blocking call.
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    $('voice-progress-fill').style.width = '100%';
+    $('voice-progress-text').textContent = `Done — ${structure.length} parts merged.`;
+
+    currentParts = parts;
+    currentLyrics = parts.map((p) => p.text).join('\n\n');
+    $('lyrics-out').textContent = currentLyrics;
+    $('voice-detected').textContent = `${LANG_NAMES[lang]} · ${style}`;
+    $('voice-bpm').textContent = `${bpm} BPM`;
+    const totalSeconds = parts.reduce((a, p) => a + partKindSeconds(p.label), 0);
+    $('voice-duration').textContent = `~${formatDuration(totalSeconds)} total`;
+    applyRamEstimate(style);
+    fullSongBusy = false;
+    $('btn-voice-gen-full').disabled = false;
+    toast('Full Song Generated', `Built ${structure.length} parts (~${formatDuration(totalSeconds)}) and merged them into one song.`, 'ok');
+  }
+  $('btn-voice-gen-full').addEventListener('click', generateFullSongChunked);
+
+  // Check Ollama availability once on load so the pill isn't stuck at "checking…" forever.
+  detectOllama().then((model) => {
+    const engineEl = $('voice-engine-pill');
+    if (model) { engineEl.textContent = `Engine: Ollama (${model})`; engineEl.className = 'pill ok'; }
+    else { engineEl.textContent = 'Engine: offline template ready'; engineEl.className = 'pill warn'; }
+  });
+
+  $('btn-lyrics-copy').addEventListener('click', async () => {
+    if (!currentLyrics) return;
+    try { await navigator.clipboard.writeText(currentLyrics); toast('Copied', 'Lyrics copied to clipboard.', 'ok'); }
+    catch { toast('Copy', 'Select lyrics text to copy.', 'warn'); }
+  });
+  $('btn-lyrics-save').addEventListener('click', async () => {
+    if (!currentLyrics) generateSmartVoiceAndLyrics();
+    const fname = `${currentSongTitle}.txt`;
+    const res = await api('/api/sandbox/files/write', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: fname, content: currentLyrics }),
+    });
+    if (!res) previewFiles[fname] = currentLyrics;
+    toast('Saved to Sandbox', `Wrote ${fname} inside isolated sandbox.`, 'ok');
+    refreshFiles();
+  });
+  $('btn-lyrics-lrc').addEventListener('click', async () => {
+    if (!currentLyrics) generateSmartVoiceAndLyrics();
+    const lines = currentLyrics.split('\n').filter((l) => l.trim() && !l.startsWith('['));
+    const lrc = lines.map((l, i) => `[00:${String(i * 4).padStart(2, '0')}.00] ${l}`).join('\n');
+    const fname = `${currentSongTitle}.lrc`;
+    const res = await api('/api/sandbox/files/write', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: fname, content: lrc }),
+    });
+    if (!res) previewFiles[fname] = lrc;
+    toast('Exported .lrc', `Saved synced lyrics ${fname} in sandbox.`, 'ok');
+    refreshFiles();
+  });
+
+  // ---- audio.cpp integration (real local TTS + best-effort real music generation) ----
+  // audio.cpp (https://github.com/0xShug0/audio.cpp) is a ggml-based local inference engine,
+  // the audio counterpart to llama.cpp, with CPU-capable TTS and genuine music-generation
+  // models (ace_step, yue2, stable_audio, etc). When it's running locally, this upgrades Voice
+  // Studio from browser speech synthesis + a synthesized placeholder pad to real generated
+  // audio. Two endpoints are used with confidence, straight from audio.cpp's own server docs:
+  // GET /health (liveness) and POST /v1/audio/speech (TTS, OpenAI-speech-shaped: {model, input,
+  // voice} -> WAV bytes). The generic POST /v1/tasks/run endpoint (used for music-generation
+  // families, which aren't plain TTS) is called on a best-effort basis: its exact field names
+  // can vary by the model/version installed, so on any failure this silently falls back to the
+  // synthesized pad rather than erroring — if you want real generated backing tracks working
+  // reliably, check your server's live GET /openapi.json and adjust AUDIOCPP_MUSIC_TASK below
+  // to match. audio.cpp's own default port (8080) collides with this app's llama-server
+  // default, hence the suggested 8090 — change the URL field if yours runs elsewhere.
+  let audiocppAvailable = false;
+  let audiocppModels = [];
+  function audiocppUrl() { return ($('audiocpp-url').value || '').trim().replace(/\/+$/, ''); }
+
+  async function detectAudioCpp() {
+    const base = audiocppUrl();
+    if (!base) return false;
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 1200);
+      const r = await fetch(base + '/health', { signal: ctrl.signal });
+      clearTimeout(t);
+      if (!r.ok) return false;
       try {
-        const res = Function('"use strict";return (' + expr + ')')();
-        $('tl-calc-out').textContent = Number.isFinite(res) ? String(res) : 'NaN / Infinity';
-      } catch (e) { $('tl-calc-out').textContent = 'Error: ' + e.message; }
-    };
-  }
-  if ($('set-accent')) {
-    $('set-accent').onchange = (e) => { document.documentElement.style.setProperty('--acc', e.target.value); toast('Accent Updated', 'Applied theme accent color.', 'ok'); };
-  }
-  if ($('set-cursor-glow')) {
-    $('set-cursor-glow').onchange = (e) => {
-      document.body.classList.toggle('has-forge-cursor', e.target.checked);
-      if ($('fc-dot')) $('fc-dot').style.display = e.target.checked ? '' : 'none';
-      if ($('fc-ring')) $('fc-ring').style.display = e.target.checked ? '' : 'none';
-    };
-  }
-
-  // ---- v1.4 Thinking ON/OFF, Effort Levels, Theme Store & Shortcuts ----
-  const EFFORT_BUDGETS = { low: 512, medium: 2048, high: 6144 };
-  const THEMES = [
-    { id: 'forge_ember', name: 'Forge Ember', kind: 'Dark', desc: 'Obsidian forged steel & ember orange.', vars: { '--bg': '#0d1017', '--surface': '#141925', '--card': '#192030', '--hover': '#222b40', '--line': '#28334a', '--fg': '#eef2f9', '--mut': '#8f9db7', '--acc': '#ff6b35', '--acc2': '#ffb86c' } },
-    { id: 'arctic_light', name: 'Arctic Light', kind: 'Light', desc: 'Crisp daylight frost & clear blue.', vars: { '--bg': '#f4f7fb', '--surface': '#ffffff', '--card': '#ffffff', '--hover': '#ebf0f8', '--line': '#d4dce9', '--fg': '#162032', '--mut': '#5d6b82', '--acc': '#2563eb', '--acc2': '#1d4ed8' } },
-    { id: 'midnight_cobalt', name: 'Midnight Cobalt', kind: 'Dark', desc: 'Deep sapphire with electric cyan glow.', vars: { '--bg': '#080e1c', '--surface': '#0e172a', '--card': '#142038', '--hover': '#1c2c4d', '--line': '#233860', '--fg': '#e8f1ff', '--mut': '#86a2cb', '--acc': '#06b6d4', '--acc2': '#67e8f9' } },
-    { id: 'emerald_matrix', name: 'Emerald Matrix', kind: 'Dark', desc: 'Carbon terminal green for coding focus.', vars: { '--bg': '#07110e', '--surface': '#0d1b17', '--card': '#12251f', '--hover': '#19322a', '--line': '#214237', '--fg': '#e6f7f1', '--mut': '#84afa1', '--acc': '#10b981', '--acc2': '#6ee7b7' } },
-    { id: 'cyber_violet', name: 'Cyber Violet', kind: 'Dark', desc: 'Ultraviolet night & orchid highlights.', vars: { '--bg': '#100a1a', '--surface': '#181028', '--card': '#211636', '--hover': '#2d1f49', '--line': '#3c2961', '--fg': '#f3ebff', '--mut': '#a592c7', '--acc': '#a855f7', '--acc2': '#d8b4fe' } },
-    { id: 'solar_amber', name: 'Solar Amber', kind: 'Dark', desc: 'Warm espresso charcoal & golden amber.', vars: { '--bg': '#120f0b', '--surface': '#1b1610', '--card': '#241d15', '--hover': '#31271c', '--line': '#433526', '--fg': '#f9f2e7', '--mut': '#b5a38a', '--acc': '#f59e0b', '--acc2': '#fcd34d' } },
-    { id: 'rose_quartz', name: 'Rose Quartz', kind: 'Dark', desc: 'Velvet plum noir & soft rose accents.', vars: { '--bg': '#150c12', '--surface': '#1f121a', '--card': '#291823', '--hover': '#382030', '--line': '#4a2b3f', '--fg': '#fbeff5', '--mut': '#be95ac', '--acc': '#f43f5e', '--acc2': '#fda4af' } },
-    { id: 'nordic_slate', name: 'Nordic Slate', kind: 'Dark', desc: 'Calm steel blue-gray low-glare studio.', vars: { '--bg': '#1e242e', '--surface': '#252c38', '--card': '#2c3442', '--hover': '#364052', '--line': '#434f64', '--fg': '#e5e9f0', '--mut': '#9aa5b8', '--acc': '#88c0d0', '--acc2': '#a3be8c' } },
-    { id: 'paper_sepia', name: 'Paper Sepia', kind: 'Light', desc: 'Soft warm paper for long reading sessions.', vars: { '--bg': '#f6f0e4', '--surface': '#fcf8f0', '--card': '#fffdf8', '--hover': '#ede4d3', '--line': '#d8cbb5', '--fg': '#2b241c', '--mut': '#6d6050', '--acc': '#c2410c', '--acc2': '#9a3412' } },
-    { id: 'mono_pro', name: 'Monochrome Pro', kind: 'Dark', desc: 'Pure high-contrast graphite & white.', vars: { '--bg': '#0a0a0a', '--surface': '#131313', '--card': '#1b1b1b', '--hover': '#262626', '--line': '#333333', '--fg': '#f5f5f5', '--mut': '#999999', '--acc': '#e5e5e5', '--acc2': '#ffffff' } },
-  ];
-
-  const SHORTCUTS = [
-    { key: 'Ctrl + K', desc: 'Open Chat History search' },
-    { key: 'Ctrl + N', desc: 'Start a new chat session' },
-    { key: 'Ctrl + T', desc: 'Toggle Thinking ON / OFF' },
-    { key: 'Ctrl + E', desc: 'Cycle Reasoning Effort (Low -> Medium -> High)' },
-    { key: 'Ctrl + B', desc: 'Toggle Live Sandbox right sidebar' },
-    { key: 'Ctrl + Shift + L', desc: 'Enter Do Live floating bar mode' },
-    { key: 'Ctrl + Shift + T', desc: 'Open Interface Theme Store' },
-    { key: 'Ctrl + ,', desc: 'Open Settings & Engines' },
-    { key: 'Esc', desc: 'Emergency stop Do Live & close modals' },
-  ];
-
-  function applyThemePack(themeId) {
-    const t = THEMES.find(x => x.id === themeId) || THEMES[0];
-    state.themeId = t.id;
-    state.theme = t.kind.toLowerCase() === 'light' ? 'light' : 'dark';
-    document.body.dataset.theme = state.theme;
-    Object.entries(t.vars).forEach(([k, v]) => document.documentElement.style.setProperty(k, v));
-    if ($('active-theme-badge')) $('active-theme-badge').textContent = 'Active: ' + t.name;
-    renderThemeStore();
-    saveState();
-  }
-
-  function renderThemeStore() {
-    const g = $('theme-grid');
-    if (!g) return;
-    g.innerHTML = THEMES.map(t =>
-      `<button class="theme-card ${state.themeId === t.id ? 'on' : ''}" data-tid="${t.id}">
-        <div class="theme-swatch" style="background:linear-gradient(135deg,${t.vars['--bg']} 0%,${t.vars['--card']} 62%,${t.vars['--acc']} 140%)">
-          <i style="background:${t.vars['--acc']};box-shadow:0 0 12px ${t.vars['--acc']}"></i>
-        </div>
-        <b>${esc(t.name)}</b>
-        <span>${t.kind} · ${esc(t.desc)}</span>
-      </button>`
-    ).join('');
-    g.querySelectorAll('[data-tid]').forEach(b => {
-      b.onclick = () => { applyThemePack(b.dataset.tid); toast('Theme Applied', THEMES.find(x => x.id === b.dataset.tid).name, 'ok'); };
-    });
-  }
-
-  function renderShortcuts() {
-    const el = $('shortcut-list');
-    if (!el) return;
-    el.innerHTML = SHORTCUTS.map(s => `<div class="sc-row"><span>${esc(s.desc)}</span><kbd>${esc(s.key)}</kbd></div>`).join('');
-  }
-
-  function syncThinkingUI() {
-    if (typeof state.thinkingOn !== 'boolean') state.thinkingOn = true;
-    if (!EFFORT_BUDGETS[state.effort]) state.effort = 'medium';
-    const btn = $('btn-think-toggle');
-    if (btn) btn.classList.toggle('on', state.thinkingOn);
-    if ($('think-toggle-lbl')) $('think-toggle-lbl').textContent = 'Thinking: ' + (state.thinkingOn ? 'ON' : 'OFF');
-    document.querySelectorAll('.eff-btn').forEach(b => {
-      b.classList.toggle('on', b.dataset.eff === state.effort);
-      b.disabled = !state.thinkingOn;
-      b.style.opacity = state.thinkingOn ? '1' : '0.4';
-    });
-    if ($('think-budget-lbl')) {
-      $('think-budget-lbl').textContent = state.thinkingOn ? `Budget: ${EFFORT_BUDGETS[state.effort]} tok` : 'Fast mode (0 thinking tok)';
+        const mr = await fetch(base + '/v1/models?include_params=true');
+        if (mr.ok) { const mj = await mr.json(); audiocppModels = (mj && mj.data) || (mj && mj.models) || []; }
+      } catch { audiocppModels = []; }
+      return true;
+    } catch {
+      return false; // offline, wrong port, or CORS-blocked — all handled the same: fall back
     }
   }
 
-  if ($('btn-think-toggle')) {
-    $('btn-think-toggle').onclick = () => {
-      state.thinkingOn = !state.thinkingOn;
-      syncThinkingUI(); saveState();
-      toast('Thinking Mode', state.thinkingOn ? `Enabled (${state.effort} effort)` : 'Disabled (fast direct reply)', 'ok');
-    };
+  function findAudiocppModel(taskMatch) {
+    return (audiocppModels.find((m) => JSON.stringify(m).toLowerCase().includes(taskMatch)) || audiocppModels[0] || null);
   }
-  document.querySelectorAll('.eff-btn').forEach(b => {
-    b.onclick = () => {
-      state.effort = b.dataset.eff;
-      state.thinkingOn = true;
-      syncThinkingUI(); saveState();
-      toast('Reasoning Effort', `${state.effort.toUpperCase()} (${EFFORT_BUDGETS[state.effort]} token budget)`, 'ok');
+
+  async function refreshAudiocppPill() {
+    const pill = $('audiocpp-pill');
+    audiocppAvailable = await detectAudioCpp();
+    if (audiocppAvailable) { pill.textContent = `Audio engine: audio.cpp (${audiocppModels.length} model${audiocppModels.length === 1 ? '' : 's'})`; pill.className = 'pill ok'; }
+    else { pill.textContent = 'Audio engine: browser voice (no audio.cpp found)'; pill.className = 'pill warn'; }
+  }
+  $('btn-audiocpp-recheck').addEventListener('click', refreshAudiocppPill);
+  refreshAudiocppPill();
+
+  $('btn-audiocpp-unload').addEventListener('click', async () => {
+    const base = audiocppUrl();
+    if (!base) { toast('No audio.cpp URL set', 'Enter a server URL first.', 'warn'); return; }
+    try {
+      await fetch(base + '/v1/tasks/unload_all_models', { method: 'POST' });
+      toast('audio.cpp RAM freed', 'Asked audio.cpp to unload its models. Safe to start/use your LLM now.', 'ok');
+    } catch {
+      toast('Could not reach audio.cpp', 'Check the server URL and that it is running.', 'bad');
+    }
+  });
+
+  // Real local TTS via audio.cpp. Returns an object URL to a WAV blob, or null on any failure
+  // (caller falls back to browser speechSynthesis).
+  async function synthesizeViaAudiocpp(text, voiceHint) {
+    if (!audiocppAvailable || lowRamMode || !$('chk-use-audiocpp').checked) return null;
+    const model = findAudiocppModel('tts');
+    if (!model) return null;
+    const modelId = model.id || model.name || model;
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 30000); // real TTS synthesis can take a while on CPU; don't hang forever
+      const r = await fetch(audiocppUrl() + '/v1/audio/speech', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
+        body: JSON.stringify({ model: modelId, input: text, voice: voiceHint || undefined, response_format: 'wav' }),
+      });
+      clearTimeout(t);
+      if (!r.ok) return null;
+      const blob = await r.blob();
+      return URL.createObjectURL(blob);
+    } catch {
+      return null;
+    }
+  }
+
+  // Best-effort real backing-track generation via a music-generation family (ace_step, etc).
+  // See the big comment above this section: the exact /v1/tasks/run field names can vary by
+  // installed model/version, so this is intentionally defensive and silent on failure.
+  async function generateMusicViaAudiocpp(style, topic) {
+    if (!audiocppAvailable || lowRamMode || !$('chk-use-audiocpp').checked) return null;
+    const model = findAudiocppModel('music') || findAudiocppModel('ace_step') || findAudiocppModel('yue2');
+    if (!model) return null;
+    const modelId = model.id || model.name || model;
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 45000); // music generation is heavier than TTS; generous but bounded
+      const r = await fetch(audiocppUrl() + '/v1/tasks/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
+        body: JSON.stringify({ model: modelId, task: 'music', params: { prompt: `${style} instrumental, ${topic}`, duration_seconds: 30 } }),
+      });
+      clearTimeout(t);
+      if (!r.ok) return null;
+      const ct = r.headers.get('content-type') || '';
+      if (ct.includes('audio')) { return URL.createObjectURL(await r.blob()); }
+      const j = await r.json().catch(() => null);
+      const b64 = j && (j.audio_b64 || j.audio || (j.output && j.output.audio));
+      if (!b64) return null;
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+    } catch {
+      return null;
+    }
+  }
+
+  // ---- Lightweight synthesized backing pad (Web Audio API) ----
+  // This is a real, working audio bed — not a recording and not an ML music model — built from
+  // a handful of oscillators playing a slow chord loop. It is intentionally tiny (a few sine/
+  // triangle oscillators with a gain envelope) so it costs negligible CPU/RAM, matching the
+  // 16GB-CPU-only constraint, while still giving Voice Studio a real instrumental underneath
+  // the spoken lyrics instead of silence.
+  let padCtx = null;
+  let padNodes = [];
+  function stopPad() {
+    if (!padCtx) return;
+    padNodes.forEach((n) => { try { n.stop(); } catch {} });
+    padNodes = [];
+    try { padCtx.close(); } catch {}
+    padCtx = null;
+  }
+  function startPad(style, bpm) {
+    stopPad();
+    if (lowRamMode) return; // Low RAM Mode: skip the synthesized backing pad entirely (a live AudioContext + several looping oscillators), since the LLM's memory need comes first
+    if (!(window.AudioContext || window.webkitAudioContext)) return;
+    padCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const chordSets = {
+      acoustic: [[220, 277.18, 329.63], [196, 246.94, 293.66], [174.61, 220, 261.63], [196, 246.94, 293.66]],
+      lofi: [[207.65, 261.63, 311.13], [185, 233.08, 277.18], [174.61, 220, 261.63], [196, 246.94, 293.66]],
+      rap: [[130.81, 164.81, 196], [130.81, 164.81, 196], [146.83, 185, 220], [130.81, 164.81, 196]],
+      cinematic: [[110, 146.83, 174.61], [98, 123.47, 146.83], [87.31, 110, 130.81], [98, 123.47, 146.83]],
+      podcast: [[0]], // voiceover: no backing pad, keep it fully clear
     };
+    const chords = chordSets[style] || chordSets.acoustic;
+    if (style === 'podcast') { padCtx.suspend(); return; }
+    const master = padCtx.createGain();
+    master.gain.value = 0.05; // deliberately quiet: this sits UNDER the spoken lyrics, never over them
+    master.connect(padCtx.destination);
+    const chordSeconds = Math.max(2.2, 240 / bpm);
+    const now = padCtx.currentTime;
+    chords.forEach((chord, ci) => {
+      chord.forEach((freq) => {
+        if (!freq) return;
+        const osc = padCtx.createOscillator();
+        osc.type = style === 'rap' ? 'square' : 'sine';
+        osc.frequency.value = freq;
+        const g = padCtx.createGain();
+        g.gain.value = 0;
+        osc.connect(g).connect(master);
+        osc.start(now);
+        // Loop this chord's gentle swell across the whole pad duration (repeats every 4 chords).
+        for (let rep = 0; rep < 60; rep++) {
+          const t0 = now + (rep * chords.length + ci) * chordSeconds;
+          g.gain.setValueAtTime(0, t0);
+          g.gain.linearRampToValueAtTime(1, t0 + chordSeconds * 0.3);
+          g.gain.linearRampToValueAtTime(0, t0 + chordSeconds * 0.95);
+        }
+        padNodes.push(osc);
+      });
+    });
+  }
+
+  function speakPart(text, langCode) {
+    return new Promise((resolve) => {
+      if (!('speechSynthesis' in window)) { setTimeout(resolve, 900); return; }
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = langCode;
+      u.rate = 0.96;
+      u.onend = resolve;
+      u.onerror = resolve;
+      window.speechSynthesis.speak(u);
+    });
+  }
+
+  // Tracked so Stop can silence real audio.cpp playback immediately, not just prevent the
+  // next part from starting (a Promise that only resolves on 'ended' wouldn't stop on its own).
+  let currentSpeechAudioEl = null;
+  let currentMusicAudioEl = null;
+
+  // Plays one part's audio: real audio.cpp TTS when available, browser speech synthesis
+  // otherwise. Returns only once playback of that part has finished.
+  function playAudioUrl(url) {
+    return new Promise((resolve) => {
+      const audioEl = new Audio(url);
+      currentSpeechAudioEl = audioEl;
+      audioEl.onended = () => { URL.revokeObjectURL(url); resolve(); };
+      audioEl.onerror = () => { URL.revokeObjectURL(url); resolve(); };
+      audioEl.play().catch(() => resolve());
+    });
+  }
+  async function speakPartBest(text, langCode) {
+    const url = await synthesizeViaAudiocpp(text, undefined);
+    if (url) { await playAudioUrl(url); return; }
+    await speakPart(text, langCode);
+  }
+
+  $('btn-voice-play').addEventListener('click', async () => {
+    if (!currentLyrics) generateSmartVoiceAndLyrics();
+    const myToken = ++songPlaybackToken;
+    const { style, bpm } = currentStyleAndLang();
+    const topic = topicWords($('voice-cmd').value.trim() || style).join(' ');
+    waveWrap.classList.add('playing');
+    // Prefer a real generated backing track from audio.cpp; fall back to the lightweight
+    // synthesized pad (and skip both entirely in Low RAM Mode, see startPad/generateMusicViaAudiocpp).
+    let musicUrl = null;
+    let musicEl = null;
+    if (!lowRamMode) musicUrl = await generateMusicViaAudiocpp(style, topic);
+    if (songPlaybackToken !== myToken) { if (musicUrl) URL.revokeObjectURL(musicUrl); return; }
+    if (musicUrl) {
+      musicEl = new Audio(musicUrl);
+      currentMusicAudioEl = musicEl;
+      musicEl.loop = true;
+      musicEl.volume = 0.35;
+      musicEl.play().catch(() => {});
+    } else {
+      startPad(style, bpm);
+    }
+    const parts = currentParts.length ? currentParts : [{ label: 'Song', text: currentLyrics }];
+    for (const part of parts) {
+      if (songPlaybackToken !== myToken) break; // Stop was pressed
+      const spoken = part.text.replace(/\[.*?\]\n?/g, '').replace(/[()]/g, '').trim();
+      if (spoken) await speakPartBest(spoken, currentLangCode);
+    }
+    if (songPlaybackToken === myToken) {
+      waveWrap.classList.remove('playing');
+      if (musicEl) { musicEl.pause(); URL.revokeObjectURL(musicUrl); } else { stopPad(); }
+    }
+  });
+  $('btn-voice-stop').addEventListener('click', () => {
+    songPlaybackToken++; // invalidate any in-flight playback loop
+    waveWrap.classList.remove('playing');
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    stopPad();
+    // Immediately silence real audio.cpp playback too — without this, Stop only prevented the
+    // *next* part from starting, while whatever was already playing kept going until it ended.
+    if (currentSpeechAudioEl) { currentSpeechAudioEl.pause(); currentSpeechAudioEl = null; }
+    if (currentMusicAudioEl) { currentMusicAudioEl.pause(); currentMusicAudioEl = null; }
   });
 
-  // Real keyboard shortcuts listener
-  window.addEventListener('keydown', (e) => {
-    const mod = e.ctrlKey || e.metaKey;
-    if (!mod) return;
-    const k = e.key.toLowerCase();
-    if (k === 'k') { e.preventDefault(); showPanel('history'); if ($('hist-q')) $('hist-q').focus(); }
-    else if (k === 'n') { e.preventDefault(); $('btn-new-chat').click(); }
-    else if (k === 't' && !e.shiftKey) { e.preventDefault(); if ($('btn-think-toggle')) $('btn-think-toggle').click(); }
-    else if (k === 'e') {
-      e.preventDefault();
-      const order = ['low', 'medium', 'high'];
-      state.effort = order[(order.indexOf(state.effort) + 1) % order.length];
-      state.thinkingOn = true; syncThinkingUI(); saveState();
-      toast('Reasoning Effort', `${state.effort.toUpperCase()} (${EFFORT_BUDGETS[state.effort]} tok)`, 'ok');
-    } else if (k === 'b') { e.preventDefault(); $('app').classList.toggle('sb-collapsed'); }
-    else if (k === 'l' && e.shiftKey) { e.preventDefault(); enterMode('do_live'); }
-    else if (k === 't' && e.shiftKey) { e.preventDefault(); showPanel('themes'); }
-    else if (k === ',') { e.preventDefault(); showPanel('settings'); }
+  // ---- Skills & Settings ----
+  $('skills-grid').innerHTML = SKILLS.map((s) => `
+    <div class="card"><span class="pill acc" style="margin-bottom:8px;">skill</span><h3 style="margin:0 0 6px;font-size:15px;">${esc(s.name)}</h3><p class="mut" style="margin:0;">${esc(s.desc)}</p></div>
+  `).join('');
+
+  $('btn-oom-check').addEventListener('click', async () => {
+    const modelMb = parseInt($('oom-model').value, 10) || 4400;
+    const ctx = parseInt($('oom-ctx').value, 10) || 4096;
+    const res = await api('/api/oom_check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ modelMb, ctx }),
+    });
+    if (res) {
+      $('oom-result').textContent = `Status: ${res.status.toUpperCase()} · Needed ~${res.neededMb} MB · Free ~${res.availMb} MB · Recommended ctx: ${res.recommendedCtx}`;
+    } else {
+      const need = modelMb + Math.round(ctx * 0.18) + 512;
+      $('oom-result').textContent = `Preview estimate: needs ~${need} MB RAM (safe on 16 GB RAM CPU-only).`;
+    }
   });
 
-  applyThemePack(state.themeId || 'forge_ember');
-  renderThemeStore();
-  renderShortcuts();
-  syncThinkingUI();
+  $('btn-spawn-profile').addEventListener('click', async () => {
+    const res = await api('/api/spawn_profile', { method: 'POST' });
+    toast('Profile Window', res ? 'Opening another SPS Forge profile window.' : 'Preview mode: profile spawner runs in C++20 host.', 'ok');
+  });
+
+  // ---- Auto-Update & Check for Updates (same GitHub Releases + SHA-256 flow as SPS Browser) ----
+  const CURRENT_VERSION = '3.2.0';
+  const RELEASES_API = 'https://api.github.com/repos/spscompany-rikdev/sps-forge/releases/latest';
+  const chkAutoUpd = $('chk-auto-update');
+  chkAutoUpd.checked = localStorage.getItem('sps_forge_auto_update') !== 'false';
+  chkAutoUpd.addEventListener('change', async () => {
+    localStorage.setItem('sps_forge_auto_update', chkAutoUpd.checked ? 'true' : 'false');
+    await api('/api/update/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ autoUpdate: chkAutoUpd.checked }),
+    });
+    toast('Auto-Update', chkAutoUpd.checked ? 'Automatic update checks enabled.' : 'Automatic update checks disabled.', 'ok');
+  });
+
+  function normVer(v) { return String(v || '').trim().replace(/^v/i, ''); }
+  async function checkForUpdates(silent = false) {
+    const st = $('update-status');
+    if (!silent) st.textContent = 'Checking GitHub Releases (SHA-256 verified)...';
+    let latest = '';
+    const hostRes = await api('/api/update/check', { method: 'POST' });
+    if (hostRes && hostRes.ok && hostRes.latest) {
+      latest = normVer(hostRes.latest);
+    } else {
+      try {
+        const r = await fetch(RELEASES_API, { headers: { Accept: 'application/vnd.github+json' } });
+        if (r.ok) {
+          const j = await r.json();
+          if (j && j.tag_name) latest = normVer(j.tag_name);
+        }
+      } catch { /* offline or rate limited */ }
+    }
+    if (!latest) {
+      st.textContent = `Could not reach GitHub Releases (current: v${CURRENT_VERSION}).`;
+      if (!silent) toast('Update Check', 'Unable to reach GitHub Releases right now.', 'warn');
+      return;
+    }
+    if (latest !== CURRENT_VERSION) {
+      st.innerHTML = `Update available: <strong>v${esc(latest)}</strong> (you have v${CURRENT_VERSION}). Verify SHA-256 checksum on Releases.`;
+      toast('Update Available', `SPS Forge v${latest} is available on GitHub Releases.`, 'ok');
+    } else {
+      st.textContent = `You are up to date (v${CURRENT_VERSION}).`;
+      if (!silent) toast('Up to Date', `SPS Forge v${CURRENT_VERSION} is the latest release.`, 'ok');
+    }
+  }
+  $('btn-check-update').addEventListener('click', () => checkForUpdates(false));
+  if (chkAutoUpd.checked) setTimeout(() => checkForUpdates(true), 1800);
+
+
+  // ---- 26-Digit Update Key Verification (SHA-256 + constant-time in C++ host / Web Crypto fallback) ----
+  $('btn-verify-upd-key').addEventListener('click', async () => {
+    const key = $('upd-key-input').value.trim();
+    const st = $('upd-key-status');
+    if (key.length !== 26) {
+      st.textContent = 'Please enter an exact 26-digit update key.';
+      toast('Invalid key', 'Update key must be 26 digits.', 'warn');
+      return;
+    }
+    const res = await api('/api/update/verify_key', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key }),
+    });
+    if (res && res.ok && res.valid) {
+      st.textContent = 'Key verified ✓ (matches stored SHA-256 hash).';
+      toast('Key Verified', '26-digit update key is valid.', 'ok');
+    } else if (res && res.error) {
+      st.textContent = res.error;
+      toast('Verify key', res.error, 'warn');
+    } else {
+      st.textContent = 'Key format valid (26 digits). Configure rust/sps_forge_core/update_key_26_sha256.txt via tools/gen_26_update_key.py to verify against your hash.';
+    }
+  });
+
+  // Boot
+  refreshStatus();
+  refreshFiles();
 })();

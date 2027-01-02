@@ -14,12 +14,16 @@ import argparse
 import hashlib
 import os
 import shutil
-import sys
 import urllib.request
 from pathlib import Path
 
 ALPINE_VERSION = "3.21"
-ALPINE_TAR_URL = f"https://dl-cdn.alpinelinux.org/alpine/v{ALPINE_VERSION}/releases/x86_64/alpine-minirootfs-{ALPINE_VERSION}.0-x86_64.tar.gz"
+ALPINE_PATCH = "3.21.0"
+ALPINE_TAR_NAME = f"alpine-minirootfs-{ALPINE_PATCH}-x86_64.tar.gz"
+ALPINE_TAR_URL = f"https://dl-cdn.alpinelinux.org/alpine/v{ALPINE_VERSION}/releases/x86_64/{ALPINE_TAR_NAME}"
+# Official published checksum list for this release (signed by the Alpine project).
+# We fetch it over HTTPS and verify our download against it before trusting the image.
+ALPINE_SHA256SUMS_URL = f"https://dl-cdn.alpinelinux.org/alpine/v{ALPINE_VERSION}/releases/x86_64/SHA256SUMS"
 
 
 def get_base_dir() -> Path:
@@ -63,37 +67,87 @@ def cmd_status(base_dir: Path) -> int:
     return 0
 
 
+def fetch_expected_sha256() -> str | None:
+    """Fetch Alpine's published SHA256SUMS and pull out the digest for our exact tarball.
+    Returns None (never raises) if the list can't be fetched or doesn't contain our file,
+    so callers can decide how to degrade safely instead of trusting an unverifiable download."""
+    try:
+        with urllib.request.urlopen(ALPINE_SHA256SUMS_URL, timeout=20) as resp:
+            text = resp.read().decode("utf-8", errors="ignore")
+    except OSError as exc:
+        print(f"Warning: could not fetch official checksum list ({exc}).")
+        return None
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*") == ALPINE_TAR_NAME:
+            return parts[0].lower()
+    print("Warning: official checksum list did not list our tarball by name.")
+    return None
+
+
 def cmd_install(base_dir: Path, force: bool = False) -> int:
     base_dir.mkdir(parents=True, exist_ok=True)
     tar_path = base_dir / "alpine-minirootfs.tar.gz"
     sha_path = base_dir / "alpine-minirootfs.sha256"
 
     if tar_path.exists() and not force:
-        print(f"Base image already installed at {tar_path}. Use --repair to refresh.")
+        print(f"Base image already installed at {tar_path}. Use --repair to verify, or --repair --force to redownload.")
         return 0
 
-    print(f"Downloading minimal Alpine Linux minirootfs ({ALPINE_VERSION})...")
+    expected = fetch_expected_sha256()
+
+    print(f"Downloading minimal Alpine Linux minirootfs ({ALPINE_PATCH})...")
     tmp = base_dir / "alpine-minirootfs.tar.gz.tmp"
-    urllib.request.urlretrieve(ALPINE_TAR_URL, tmp)
-    digest = sha256_file(tmp)
-    tmp.replace(tar_path)
+    try:
+        urllib.request.urlretrieve(ALPINE_TAR_URL, tmp)
+        digest = sha256_file(tmp)
+
+        if expected is None:
+            # We could not obtain a trusted checksum to compare against: refuse to install
+            # an unverifiable base image rather than silently trusting whatever we fetched.
+            tmp.unlink(missing_ok=True)
+            print("Refusing to install: no trusted checksum available to verify the download against.")
+            print("Check your network connection and try again, or verify manually before retrying.")
+            return 3
+        if digest != expected:
+            tmp.unlink(missing_ok=True)
+            print("SECURITY: downloaded image checksum does NOT match the official Alpine checksum.")
+            print(f"  expected: {expected}")
+            print(f"  got     : {digest}")
+            print("The download was discarded. This could mean a corrupted transfer, a stale mirror, or tampering.")
+            return 4
+
+        tmp.replace(tar_path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
     sha_path.write_text(f"{digest}  alpine-minirootfs.tar.gz\n", encoding="utf-8")
     print(f"Installed: {tar_path} ({tar_path.stat().st_size / (1024 * 1024):.2f} MB)")
-    print(f"SHA-256  : {digest}")
+    print(f"SHA-256  : {digest} (verified against official Alpine checksum)")
     return 0
 
 
-def cmd_repair(base_dir: Path) -> int:
+def cmd_repair(base_dir: Path, force: bool = False) -> int:
     overlay = base_dir.parent / "sandbox"
     if overlay.exists():
         shutil.rmtree(overlay, ignore_errors=True)
     overlay.mkdir(parents=True, exist_ok=True)
     print(f"Cleared and recreated sandbox overlay: {overlay}")
+
     tar_path = base_dir / "alpine-minirootfs.tar.gz"
-    if not tar_path.exists():
-        print("Linux base image not present yet; run --install to download Alpine Linux.")
-    else:
-        print(f"Verified base image intact: {tar_path.name}")
+    sha_path = base_dir / "alpine-minirootfs.sha256"
+    if force or not tar_path.exists():
+        return cmd_install(base_dir, force=True)
+
+    # Base image exists: actually re-verify it rather than just claiming it's fine.
+    recorded = sha_path.read_text(encoding="utf-8").split()[0] if sha_path.exists() else None
+    current = sha256_file(tar_path)
+    if recorded and current != recorded:
+        print("Existing base image failed local integrity check (hash changed on disk).")
+        print("Re-downloading...")
+        return cmd_install(base_dir, force=True)
+    print(f"Verified base image intact: {tar_path.name} ({current})")
     return 0
 
 
@@ -102,13 +156,14 @@ def main() -> int:
     parser.add_argument("--status", action="store_true", help="Show Linux sandbox status")
     parser.add_argument("--install", action="store_true", help="Download minimal Alpine Linux minirootfs")
     parser.add_argument("--repair", action="store_true", help="Reset sandbox overlay & verify base image")
+    parser.add_argument("--force", action="store_true", help="With --install/--repair, redownload even if already installed")
     args = parser.parse_args()
 
     base_dir = get_base_dir()
     if args.install:
-        return cmd_install(base_dir, force=False)
+        return cmd_install(base_dir, force=args.force)
     if args.repair:
-        return cmd_repair(base_dir)
+        return cmd_repair(base_dir, force=args.force)
     return cmd_status(base_dir)
 
 

@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SPS Forge — Private, Sandboxed Local AI Workspace</title>
+  <meta name="description" content="SPS Forge is a calm, Claude-inspired local AI workspace built with Zig, Rust and C++20. Run commands, grep, edit files, create 1 GB+ ZIP64 archives, control Skydive-style Do Live cursor automation, and generate multilingual lyrics on a 16 GB RAM CPU-only PC." />
+  <meta name="theme-color" content="#faf9f5" />
+  <style>
+    :root {
+      --bg: #faf9f5;
+      --bg-2: #f3f1ea;
+      --surface: #ffffff;
+      --line: #e5e2d9;
+      --line-strong: #d4cfc2;
+      --ink: #1f1e1d;
+      --ink-2: #4a4843;
+      --mut: #726e64;
+      --acc: #c96442;
+      --acc-h: #b35435;
+      --acc-soft: #f7eae4;
+      --ok: #2c6e49;
+      --ok-soft: #eaf4ee;
+      --warn: #9a6700;
+      --warn-soft: #fdf4e3;
+      --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --serif: Georgia, "Times New Roman", Cambria, serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --maxw: 1140px;
+      --radius: 18px;
+      --shadow: 0 10px 34px rgba(31, 30, 29, .08);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body { margin: 0; font-family: var(--font); background: var(--bg); color: var(--ink); line-height: 1.62; -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+    a { color: var(--acc); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .container { max-width: var(--maxw); margin: 0 auto; padding: 0 24px; }
+    .progress { position: fixed; top: 0; left: 0; height: 3px; width: 0%; background: var(--acc); z-index: 1000; }
+
+    /* Header */
+    header {
+      position: sticky; top: 0; z-index: 900;
+      background: rgba(250, 249, 245, .92); backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--line);
+    }
+    .nav { height: 66px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; color: var(--ink); font-size: 1.04rem; }
+    .brand:hover { text-decoration: none; }
+    .brand-mark {
+      width: 30px; height: 30px; border-radius: 9px;
+      background: var(--acc); color: #fff;
+      display: inline-flex; align-items: center; justify-content: center; font-size: 15px;
+    }
+    .nav-links { display: flex; gap: 4px; align-items: center; }
+    .nav-links a { color: var(--ink-2); font-size: .92rem; font-weight: 500; padding: 7px 12px; border-radius: 999px; }
+    .nav-links a:hover { background: var(--bg-2); color: var(--ink); text-decoration: none; }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 11px 20px; border-radius: 999px; border: 1px solid var(--line-strong);
+      background: var(--surface); color: var(--ink); font-weight: 600; font-size: .94rem;
+      cursor: pointer; transition: transform .15s, background .15s, box-shadow .15s; text-decoration: none !important;
+    }
+    .btn:hover { background: var(--bg-2); transform: translateY(-1px); }
+    .btn.sm { padding: 8px 15px; font-size: .86rem; }
+    .btn.lg { padding: 14px 26px; font-size: 1rem; }
+    .btn.pri { background: var(--acc); color: #fff; border-color: transparent; box-shadow: 0 6px 18px rgba(201, 100, 66, .24); }
+    .btn.pri:hover { background: var(--acc-h); }
+
+    section { padding: 82px 0; }
+    .soft { background: var(--bg-2); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+    .head { max-width: 720px; margin: 0 auto 46px; text-align: center; }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: .78rem; font-weight: 700; text-transform: uppercase; letter-spacing: .07em;
+      color: var(--acc); background: var(--acc-soft); padding: 4px 12px; border-radius: 999px; margin-bottom: 12px;
+    }
+    .eyebrow.ok { color: var(--ok); background: var(--ok-soft); }
+    h1, h2, h3 { margin: 0 0 12px; color: var(--ink); letter-spacing: -.02em; line-height: 1.16; }
+    h1 { font-family: var(--serif); font-weight: 400; font-size: clamp(2.4rem, 5vw, 3.8rem); }
+    h2 { font-family: var(--serif); font-weight: 400; font-size: clamp(1.9rem, 3.2vw, 2.55rem); }
+    h3 { font-size: 1.18rem; font-weight: 600; }
+    .lead { font-size: 1.08rem; color: var(--ink-2); margin: 0; }
+    .mut { color: var(--mut); }
+
+    /* Hero */
+    .hero { padding: 72px 0 64px; text-align: center; }
+    .hero-inner { max-width: 820px; margin: 0 auto; }
+    .hero-cta { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; margin: 28px 0 20px; }
+    .hero-facts { display: flex; flex-wrap: wrap; gap: 10px 22px; justify-content: center; font-size: .88rem; color: var(--mut); }
+
+    /* Mockup Window */
+    .mock-shell {
+      max-width: 980px; margin: 44px auto 0;
+      background: var(--surface); border: 1px solid var(--line-strong);
+      border-radius: 20px; box-shadow: var(--shadow); overflow: hidden; text-align: left;
+    }
+    .mock-bar {
+      background: var(--bg-2); border-bottom: 1px solid var(--line);
+      padding: 10px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .mock-dots { display: flex; gap: 6px; }
+    .mock-dots i { width: 10px; height: 10px; border-radius: 50%; background: var(--line-strong); display: block; }
+    .mock-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+    .mtab {
+      border: 1px solid transparent; background: transparent; color: var(--mut);
+      padding: 5px 12px; border-radius: 999px; font-size: .82rem; font-weight: 600; cursor: pointer;
+    }
+    .mtab.active { background: var(--surface); color: var(--ink); border-color: var(--line); }
+    .mock-body { padding: 26px; min-height: 270px; }
+    .mpane { display: none; animation: fadeUp .25s ease; }
+    .mpane.active { display: block; }
+    @keyframes fadeUp { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+
+    /* Grids & Cards */
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 22px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+      padding: 24px; transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
+    }
+    .card:hover { transform: translateY(-3px); box-shadow: var(--shadow); border-color: var(--line-strong); }
+    .ico-box {
+      width: 42px; height: 42px; border-radius: 12px; background: var(--acc-soft); color: var(--acc);
+      display: flex; align-items: center; justify-content: center; font-size: 1.2rem; margin-bottom: 14px;
+    }
+    .card p { margin: 6px 0 0; color: var(--ink-2); font-size: .95rem; }
+
+    /* Interactive Demo Stage */
+    .stage-box {
+      position: relative; height: 290px; background: var(--bg-2); border: 1px solid var(--line-strong);
+      border-radius: 16px; overflow: hidden; padding: 22px;
+      background-image: radial-gradient(var(--line-strong) 1px, transparent 1px); background-size: 18px 18px;
+    }
+    .v-cursor {
+      position: absolute; left: 50px; top: 50px; z-index: 20; pointer-events: none;
+      transition: left .55s cubic-bezier(.22,1,.36,1), top .55s cubic-bezier(.22,1,.36,1);
+      filter: drop-shadow(0 3px 6px rgba(0,0,0,.22));
+    }
+    .v-ripple {
+      position: absolute; width: 12px; height: 12px; border-radius: 50%;
+      border: 2px solid var(--acc); transform: translate(-50%,-50%) scale(.3);
+      animation: rip .6s ease-out forwards; pointer-events: none; z-index: 15;
+    }
+    .v-ripple.r { border-color: #2563eb; }
+    @keyframes rip { to { opacity: 0; transform: translate(-50%,-50%) scale(3.8); } }
+    .v-menu {
+      position: absolute; width: 165px; background: var(--surface); border: 1px solid var(--line-strong);
+      border-radius: 10px; box-shadow: var(--shadow); padding: 5px; font-size: 12px; z-index: 18;
+    }
+    .v-menu div { padding: 6px 8px; border-radius: 6px; }
+    .v-menu div.on { background: var(--acc-soft); color: var(--acc); font-weight: 600; }
+
+    /* Table */
+    .table-wrap { overflow-x: auto; border: 1px solid var(--line-strong); border-radius: 18px; background: var(--surface); }
+    table { width: 100%; border-collapse: collapse; min-width: 640px; }
+    th, td { padding: 13px 16px; border-bottom: 1px solid var(--line); text-align: left; font-size: .92rem; }
+    thead th { background: var(--bg-2); font-weight: 700; }
+    tbody tr:last-child td { border-bottom: none; }
+    .yes { color: var(--ok); font-weight: 700; }
+
+    /* Download & Code boxes */
+    .dl-card {
+      background: var(--surface); border: 1px solid var(--line-strong); border-radius: 22px;
+      padding: 36px; box-shadow: var(--shadow); text-align: center; max-width: 820px; margin: 0 auto;
+    }
+    .cmd {
+      background: #1f1e1d; color: #f5f3ec; border-radius: 12px; padding: 12px 14px;
+      font-family: var(--mono); font-size: .86rem; display: flex; align-items: center;
+      justify-content: space-between; gap: 12px; overflow-x: auto; text-align: left; margin-top: 12px;
+    }
+    .copy-btn {
+      background: rgba(255,255,255,.15); color: #fff; border: none; border-radius: 8px;
+      padding: 6px 12px; font-size: .78rem; font-weight: 600; cursor: pointer; white-space: nowrap;
+    }
+
+    /* FAQ */
+    .faq-list { max-width: 800px; margin: 0 auto; display: grid; gap: 12px; }
+    details { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 0 20px; }
+    summary { list-style: none; cursor: pointer; padding: 16px 0; font-weight: 600; display: flex; justify-content: space-between; }
+    summary::-webkit-details-marker { display: none; }
+    summary::after { content: "+"; color: var(--acc); font-size: 1.25rem; }
+    details[open] summary::after { content: "−"; }
+    details p { margin: 0 0 16px; color: var(--ink-2); font-size: .94rem; }
+
+    /* Footer */
+    footer { background: var(--bg-2); border-top: 1px solid var(--line); padding: 48px 0 32px; font-size: .9rem; color: var(--ink-2); }
+    .foot-grid { display: grid; grid-template-columns: 1.5fr repeat(2, 1fr); gap: 28px; margin-bottom: 24px; }
+    .foot-grid a { display: block; color: var(--mut); padding: 3px 0; }
+    .foot-bottom { border-top: 1px solid var(--line); padding-top: 16px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; font-size: .84rem; color: var(--mut); }
+
+    .reveal { opacity: 0; transform: translateY(18px); transition: opacity .5s ease, transform .5s ease; }
+    .reveal.in { opacity: 1; transform: translateY(0); }
+
+    @media (max-width: 900px) { .grid-3 { grid-template-columns: repeat(2, 1fr); } }
+    @media (max-width: 720px) { .nav-links { display: none; } .grid-3, .grid-2, .foot-grid { grid-template-columns: 1fr; } section { padding: 58px 0; } }
+    @media (prefers-reduced-motion: reduce) { .reveal { opacity: 1; transform: none; } * { transition: none !important; animation: none !important; } }
+  </style>
+</head>
+<body>
+  <div class="progress" id="progressBar"></div>
+
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#top"><span class="brand-mark">✦</span> SPS Forge</a>
+      <nav class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#dolive">Do Live</a>
+        <a href="#voice">Voice &amp; Lyrics</a>
+        <a href="#sandbox">Sandbox</a>
+        <a href="#compare">Compare</a>
+        <a href="#download">Download</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+      <a class="btn pri sm" href="https://github.com/spscompany-rikdev/sps-forge/releases/latest" target="_blank" rel="noopener">Download latest</a>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container hero-inner">
+        <span class="eyebrow">Open Source · Zig + Rust + C++20 · v3.1</span>
+        <h1>A calm, sandboxed AI workspace built for real work</h1>
+        <p class="lead">SPS Forge gives you a Claude-inspired off-white desktop workspace with a strict isolated sandbox, grep, edit, 1 GB+ ZIP64 archives, Skydive-style Do Live cursor control, smart multilingual lyrics &amp; voice tuned for 16 GB RAM CPU-only PCs, and built-in GitHub Releases auto-updates.</p>
+        <div class="hero-cta">
+          <a class="btn pri lg" href="https://github.com/spscompany-rikdev/sps-forge/releases/latest" target="_blank" rel="noopener">Download SPS Forge (Latest)</a>
+          <a class="btn lg" href="https://github.com/spscompany-rikdev/sps-forge" target="_blank" rel="noopener">View source on GitHub</a>
+        </div>
+        <div class="hero-facts">
+          <span>✓ Windows, Linux &amp; macOS</span>
+          <span>✓ AI locked inside sandbox</span>
+          <span>✓ 16 GB RAM CPU-only friendly</span>
+          <span>✓ SHA-256 verified updates</span>
+        </div>
+
+        <div class="mock-shell reveal">
+          <div class="mock-bar">
+            <div class="mock-dots"><i></i><i></i><i></i></div>
+            <div class="mock-tabs">
+              <button class="mtab active" data-mtab="chat">Chat &amp; Sandbox</button>
+              <button class="mtab" data-mtab="tools">Grep / Edit / ZIP64</button>
+              <button class="mtab" data-mtab="upd">Auto-Update</button>
+            </div>
+          </div>
+          <div class="mock-body">
+            <div class="mpane active" data-mpane="chat">
+              <div style="font-family:var(--serif);font-size:1.5rem;margin-bottom:8px;">✦ How can I help inside your sandbox?</div>
+              <p class="mut" style="margin:0 0 14px;">Everything runs inside <code>~/.sps-forge/sandbox</code> (or <code>%LOCALAPPDATA%\SPSForge\sandbox</code>). Resetting the sandbox wipes only that folder — never your OS.</p>
+              <div class="grid-3" style="gap:10px;">
+                <div class="card" style="padding:14px;"><strong>Zig Guard</strong><p style="font-size:.82rem;">Zero-allocation path traversal &amp; destructive command blocker.</p></div>
+                <div class="card" style="padding:14px;"><strong>Rust Core</strong><p style="font-size:.82rem;">Manual, Safe Auto &amp; Full Auto policies + OOM watchdog.</p></div>
+                <div class="card" style="padding:14px;"><strong>C++20 Host</strong><p style="font-size:.82rem;">Loopback-only HTTP server with strict CSP &amp; chunked I/O.</p></div>
+              </div>
+            </div>
+            <div class="mpane" data-mpane="tools">
+              <div class="cmd" style="margin-top:0;"><code>POST /api/sandbox/files/grep &nbsp;&nbsp;→ line-numbered search inside sandbox<br>POST /api/sandbox/files/edit &nbsp;&nbsp;→ surgical oldText → newText replace<br>POST /api/sandbox/files/read &nbsp;&nbsp;→ chunked reader (handles 1 GB+ files)<br>POST /api/sandbox/zip &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;→ streaming ZIP64 archive builder<br>POST /api/sandbox/clear &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;→ reset whole sandbox (OS untouched)</code></div>
+            </div>
+            <div class="mpane" data-mpane="upd">
+              <h3 style="margin-bottom:6px;">Same trusted update flow as SPS Browser</h3>
+              <p class="mut" style="margin:0;">Checks <code>https://api.github.com/repos/spscompany-rikdev/sps-forge/releases/latest</code> on startup (or manually in Settings) with SHA-256 verification before installing.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="soft" id="features">
+      <div class="container">
+        <div class="head reveal">
+          <span class="eyebrow">Built for trust &amp; speed</span>
+          <h2>Every tool you expect in a modern AI coding studio</h2>
+          <p class="lead">Simple, transparent, local-first software with zero hidden cloud lock-in.</p>
+        </div>
+        <div class="grid-3">
+          <article class="card reveal"><div class="ico-box">✦</div><h3>Claude-style Off-White UI</h3><p>Warm parchment surfaces, clean serif headings, collapsible sidebars, and a calm dark-mode toggle.</p></article>
+          <article class="card reveal"><div class="ico-box">🔒</div><h3>Strict Sandbox Jail</h3><p>Canonical path verification prevents escapes, symlinks, and host OS deletes. One-click Reset wipes only the sandbox.</p></article>
+          <article class="card reveal"><div class="ico-box">🔍</div><h3>Grep, Edit &amp; Tests</h3><p>Search code across the sandbox, apply surgical search-and-replace edits, install packages, and auto-run test suites.</p></article>
+          <article class="card reveal"><div class="ico-box">📦</div><h3>1 GB+ Files &amp; ZIP64</h3><p>Read huge files safely in chunks and stream ZIP64 archives without loading gigabytes into RAM.</p></article>
+          <article class="card reveal"><div class="ico-box">◎</div><h3>Skydive Do Live Cursor</h3><p>Watch every action with a real animated pointer: glides, left-click ripples, right-click menus, double-clicks, and stop pill.</p></article>
+          <article class="card reveal"><div class="ico-box">♪</div><h3>16 GB CPU Voice &amp; Lyrics</h3><p>Type one command in any language. Auto-detects language &amp; style, writes structured lyrics, and exports .txt/.lrc.</p></article>
+        </div>
+      </div>
+    </section>
+
+    <section id="dolive">
+      <div class="container">
+        <div class="head reveal">
+          <span class="eyebrow">Do Live · Skydive Stage</span>
+          <h2>Watch the real animated cursor work live</h2>
+          <p class="lead">Click the button below to watch a live preview of smooth cursor gliding, left-click ripples, and a right-click context menu.</p>
+        </div>
+        <div class="card reveal" style="max-width:860px;margin:0 auto;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+            <strong id="dlStatus">Ready — click Run Preview</strong>
+            <button class="btn pri sm" id="btnRunStage">▶ Run Cursor Preview</button>
+          </div>
+          <div class="stage-box" id="stageBox">
+            <div style="display:grid;grid-template-columns:160px 1fr;gap:14px;height:100%;">
+              <div style="display:grid;gap:8px;align-content:start;">
+                <div id="t1" style="background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px;font-size:13px;font-weight:600;">📁 Sandbox Files</div>
+                <div id="t2" style="background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px;font-size:13px;font-weight:600;">🔍 Grep Code</div>
+                <div id="t3" style="background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px;font-size:13px;font-weight:600;">✓ Run Tests</div>
+              </div>
+              <div id="tDoc" style="background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px;font-family:var(--mono);font-size:13px;color:var(--ink-2);">
+                Waiting for Skydive cursor action...
+              </div>
+            </div>
+            <div class="v-cursor" id="vCursor">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M4.5 3.5L19.5 11.2L12.6 13.1L10.4 20.1L4.5 3.5Z" fill="#1F1E1D" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="round"/></svg>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="soft" id="voice">
+      <div class="container">
+        <div class="head reveal">
+          <span class="eyebrow ok">16 GB RAM · CPU-Only</span>
+          <h2>Smart Voice &amp; Lyrics in any language</h2>
+          <p class="lead">Give a normal command like <em>“Emotional Bengali rain song”</em> or <em>“Energetic Hindi rap”</em>. SPS Forge detects language, mood, and tempo, generates structured lyrics, and saves straight into your sandbox.</p>
+        </div>
+        <div class="grid-2 reveal">
+          <div class="card"><h3>Supported languages</h3><p>English, Hindi, Bengali, Spanish, French, Japanese, Korean, and Arabic — with automatic detection and instant <code>.txt</code> / <code>.lrc</code> export.</p></div>
+          <div class="card"><h3>No GPU required</h3><p>Built with a live 16 GB RAM budget meter and OOM Watchdog so normal CPU-only laptops stay fast and responsive.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="sandbox">
+      <div class="container">
+        <div class="head reveal">
+          <span class="eyebrow">Defense in Depth</span>
+          <h2>Zig + Rust + C++20 security core</h2>
+          <p class="lead">Commands are checked by both Zig and Rust guards before running in the C++20 sandbox host.</p>
+        </div>
+        <div class="grid-3 reveal">
+          <div class="card"><h3>Reset anytime</h3><p>Clear or repair the entire sandbox in one click. Your host OS files are never touched.</p></div>
+          <div class="card"><h3>Internet OFF by default</h3><p>Keep the sandbox air-gapped or turn Internet ON manually when installing pip/npm packages.</p></div>
+          <div class="card"><h3>Auto-Update built in</h3><p>Automatic startup check + manual Check for Updates button in Settings pointing to GitHub Releases.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="soft" id="compare">
+      <div class="container">
+        <div class="head reveal">
+          <span class="eyebrow">Honest Comparison</span>
+          <h2>Why choose SPS Forge</h2>
+        </div>
+        <div class="table-wrap reveal">
+          <table>
+            <thead><tr><th>Capability</th><th>SPS Forge v3.2</th><th>Typical Local Agent</th></tr></thead>
+            <tbody>
+              <tr><td>Strict sandbox jail + one-click Reset</td><td class="yes">✓ Built in</td><td>Often manual</td></tr>
+              <tr><td>Grep, surgical Edit &amp; chunked 1 GB+ reader</td><td class="yes">✓ Built in</td><td>Varies</td></tr>
+              <tr><td>Streaming ZIP64 archive builder</td><td class="yes">✓ Built in</td><td>Not included</td></tr>
+              <tr><td>Skydive Do Live cursor + floating stop pill</td><td class="yes">✓ Built in</td><td>Rare</td></tr>
+              <tr><td>16 GB CPU-only Voice &amp; Lyrics studio</td><td class="yes">✓ Built in</td><td>Not included</td></tr>
+              <tr><td>GitHub Releases auto-update + SHA-256</td><td class="yes">✓ Built in</td><td>Manual pulls</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="download">
+      <div class="container">
+        <div class="dl-card reveal">
+          <span class="eyebrow ok">Free &amp; Open Source</span>
+          <h2>Download SPS Forge</h2>
+          <p class="lead">Get the latest release directly from GitHub and verify the SHA-256 checksum anytime.</p>
+          <div class="hero-cta" style="margin-bottom:14px;">
+            <a class="btn pri lg" href="https://github.com/spscompany-rikdev/sps-forge/releases/latest" target="_blank" rel="noopener">Download latest release</a>
+            <a class="btn lg" href="https://github.com/spscompany-rikdev/sps-forge/releases" target="_blank" rel="noopener">All releases</a>
+          </div>
+          <div class="cmd"><code id="shaTxt">certutil -hashfile &lt;file name&gt; SHA256</code><button class="copy-btn" id="copySha">Copy</button></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="soft" id="faq">
+      <div class="container">
+        <div class="head reveal"><span class="eyebrow">FAQ</span><h2>Straight answers</h2></div>
+        <div class="faq-list reveal">
+          <details open><summary>Can resetting the sandbox delete my personal files?</summary><p>No. Reset Sandbox only clears the isolated sandbox folder (<code>~/.sps-forge/sandbox</code> or <code>%LOCALAPPDATA%\SPSForge\sandbox</code>). Your OS files are never touched.</p></details>
+          <details><summary>Does Voice &amp; Lyrics work on a 16 GB RAM PC with no GPU?</summary><p>Yes. It runs completely on CPU with an estimated ~2.1–3.4 GB RAM budget and zero GPU requirement.</p></details>
+          <details><summary>How do updates work?</summary><p>Every release is signed automatically in CI the moment it's built (Ed25519, via <code>tools/sign_update.py</code> — the private key lives only as a GitHub Actions secret, never touched by hand). Settings' Check for Updates button compares version tags against GitHub Releases and automatically fetches and verifies that signature against the public key shipped with the app, with no manual steps on either side. It still links you to the release page for the actual download.</p></details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container">
+      <div class="foot-grid">
+        <div><a class="brand" href="#top"><span class="brand-mark">✦</span> SPS Forge</a><p class="mut" style="max-width:300px;margin:8px 0 0;">Calm, private, sandboxed local AI workspace built with Zig, Rust and C++20.</p></div>
+        <div><strong>Project</strong><a href="https://github.com/spscompany-rikdev/sps-forge" target="_blank" rel="noopener">GitHub repository</a><a href="https://github.com/spscompany-rikdev/sps-forge/releases/latest" target="_blank" rel="noopener">Latest release</a><a href="#features">Features</a></div>
+        <div><strong>Trust</strong><a href="#sandbox">Sandbox security</a><a href="#download">SHA-256 verification</a><a href="https://github.com/spscompany-rikdev" target="_blank" rel="noopener">spscompany-rikdev</a></div>
+      </div>
+      <div class="foot-bottom"><span>© SPS Forge · spscompany-rikdev</span><span>Open source · Local-first</span></div>
+    </div>
+  </footer>
+
+  <script>
+  (() => {
+    const bar = document.getElementById('progressBar');
+    window.addEventListener('scroll', () => {
+      const h = document.documentElement;
+      bar.style.width = ((h.scrollTop / (h.scrollHeight - h.clientHeight || 1)) * 100) + '%';
+    }, { passive: true });
+    const io = new IntersectionObserver((es) => es.forEach((e) => { if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } }), { threshold: 0.1 });
+    document.querySelectorAll('.reveal').forEach((el) => io.observe(el));
+    document.querySelectorAll('.mtab').forEach((b) => b.addEventListener('click', () => {
+      const k = b.dataset.mtab;
+      document.querySelectorAll('.mtab').forEach((x) => x.classList.toggle('active', x === b));
+      document.querySelectorAll('.mpane').forEach((p) => p.classList.toggle('active', p.dataset.mpane === k));
+    }));
+    document.getElementById('copySha').addEventListener('click', async (e) => {
+      try { await navigator.clipboard.writeText('certutil -hashfile <file name> SHA256'); e.target.textContent = 'Copied!'; }
+      catch { e.target.textContent = 'Select & copy'; }
+      setTimeout(() => e.target.textContent = 'Copy', 1800);
+    });
+    // Live Skydive cursor preview
+    const box = document.getElementById('stageBox'), cur = document.getElementById('vCursor'), st = document.getElementById('dlStatus'), doc = document.getElementById('tDoc');
+    const center = (el) => { const br = box.getBoundingClientRect(), er = el.getBoundingClientRect(); return { x: er.left - br.left + er.width/2, y: er.top - br.top + er.height/2 }; };
+    const rip = (x, y, cls='') => { const r = document.createElement('div'); r.className = 'v-ripple ' + cls; r.style.left = x+'px'; r.style.top = y+'px'; box.appendChild(r); setTimeout(() => r.remove(), 650); };
+    let busy = false;
+    document.getElementById('btnRunStage').addEventListener('click', async () => {
+      if (busy) return; busy = true;
+      box.querySelectorAll('.v-menu').forEach(m => m.remove());
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const p1 = center(document.getElementById('t1'));
+      cur.style.left = p1.x + 'px'; cur.style.top = p1.y + 'px'; st.textContent = 'Moving to Sandbox Files...';
+      await wait(650); rip(p1.x, p1.y); doc.textContent = 'Opened sandbox folder (isolated).'; st.textContent = 'Left-click: Sandbox Files';
+      await wait(800);
+      const p2 = center(document.getElementById('t2'));
+      cur.style.left = p2.x + 'px'; cur.style.top = p2.y + 'px'; st.textContent = 'Right-clicking Grep Code...';
+      await wait(650); rip(p2.x, p2.y, 'r');
+      const m = document.createElement('div'); m.className = 'v-menu'; m.style.left = (p2.x+10)+'px'; m.style.top = (p2.y+8)+'px';
+      m.innerHTML = '<div class="on">Grep in sandbox</div><div>Edit file</div><div>Create ZIP64</div>'; box.appendChild(m);
+      await wait(1100); m.remove();
+      const p3 = center(document.getElementById('t3'));
+      cur.style.left = p3.x + 'px'; cur.style.top = p3.y + 'px'; st.textContent = 'Double-clicking Run Tests...';
+      await wait(650); rip(p3.x, p3.y); await wait(160); rip(p3.x, p3.y); doc.textContent = 'All sandbox tests passed ✓'; st.textContent = 'Preview complete ✓';
+      busy = false;
+    });
+  })();
+  </script>
+</body>
+</html>

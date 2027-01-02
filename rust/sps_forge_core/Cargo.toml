@@ -2,12 +2,20 @@
 name = "sps_forge_core"
 version = "1.0.0"
 edition = "2021"
-license = "GPL-3.0-only"
+license = "Apache-2.0"
 description = "Security-hardened core engine for SPS Forge (permissions, sandbox policy, OOM watchdog, update verification)."
 
 [lib]
 name = "sps_forge_core"
 crate-type = ["rlib", "staticlib"]
 
+[features]
+# Off by default: keeps the base build at zero mandatory external crates for fast,
+# offline, cross-OS builds. Enable this for release builds that ship auto-updates,
+# so the update notice's Ed25519 signature is actually cryptographically checked
+# instead of only its SHA-256 hash (which stops corruption, not a forged update).
+signed-updates = ["dep:ed25519-dalek"]
+
 [dependencies]
 # Zero mandatory external crates so offline & cross-OS builds stay tiny and fast.
+ed25519-dalek = { version = "2", default-features = false, optional = true, features = ["fast"] }

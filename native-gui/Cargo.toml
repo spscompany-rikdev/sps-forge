@@ -8,3 +8,17 @@ description = "SPS Forge v2.0 pure native GPU desktop software (zero WebView, ze
 eframe = "0.29"
 egui = "0.29"
 sps_forge_core = { path = "../rust/sps_forge_core" }
+
+# No release profile was previously set, so this shipped with cargo's defaults (opt-level 3,
+# 16 codegen units, no LTO, unwinding panics) — fine for raw speed, but bigger on disk and a
+# bit heavier resident than it needs to be for what is mostly a UI/IO-bound app (the actual
+# heavy lifting is the external LLM process). Since the explicit goal here is leaving RAM/CPU
+# headroom for a local CPU-only LLM, size is prioritized over raw UI throughput: opt-level "s",
+# LTO, one codegen unit, stripped symbols, and panic=abort (removes unwind tables). If you'd
+# rather prioritize UI snappiness over footprint, change opt-level back to 3.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
